@@ -324,23 +324,26 @@ export async function GET(req: NextRequest) {
   let isV2Connected = false;
 
   if (isProd) {
-    status = await fetchRemoteRelayTelemetry();
-    isV1Online = Boolean(status && status.localBridge === 'ONLINE');
-    if (
-      !status ||
-      status.state === 'MT5_OFFLINE' ||
-      status.state === 'STALE' ||
-      status.state === 'TERMINAL_DISCONNECTED' ||
-      status.localBridge === 'OFFLINE'
-    ) {
-      const cloudStatus = await mt5HttpClient.getStatus();
-      if (cloudStatus && (cloudStatus.mt5Connected || (cloudStatus.localBridge === 'ONLINE' && cloudStatus.eaHeartbeatFresh))) {
+    // 1. Prioritize canonical authenticated OUTBOUND_TELEMETRY_INGRESS (Cloud KV)
+    const cloudStatus = await mt5HttpClient.getStatus().catch(() => null);
+    if (cloudStatus && (cloudStatus.mt5Connected || (cloudStatus.localBridge === 'ONLINE' && cloudStatus.eaHeartbeatFresh))) {
+      status = {
+        ...cloudStatus,
+        transport: 'OUTBOUND_TELEMETRY_INGRESS',
+        source: 'REMOTE_TELEMETRY',
+      };
+      isV1Online = true;
+    } else {
+      // 2. Fallback to legacy remote relay only when Cloud KV has no fresh snapshot
+      status = await fetchRemoteRelayTelemetry();
+      isV1Online = Boolean(status && status.localBridge === 'ONLINE');
+      // Prefer Cloud KV truthful snapshot if legacy relay also reports offline/missing
+      if (cloudStatus && (!status || status.state === 'MT5_OFFLINE')) {
         status = {
           ...cloudStatus,
           transport: 'OUTBOUND_TELEMETRY_INGRESS',
           source: 'REMOTE_TELEMETRY',
         };
-        isV1Online = true;
       }
     }
   } else {
