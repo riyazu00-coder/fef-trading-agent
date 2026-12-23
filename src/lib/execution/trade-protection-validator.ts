@@ -59,6 +59,7 @@ export interface TradeProtectionInput {
   brokerQuote?: MT5QuoteData | null;
   symbolSpec?: BrokerSymbolConstraintSpec | null;
   maxQuoteAgeMs?: number; // Default 5000ms
+  requireBrokerQuote?: boolean; // Default true (fail-closed on missing broker quote)
 }
 
 export interface NormalizedProtectionLevels {
@@ -342,8 +343,18 @@ export function validateTradeProtection(input: TradeProtectionInput): TradeProte
     }
   }
 
-  // 7. Broker Quote Freshness & Price Authority Validation
-  if (brokerQuote) {
+  // 7. Broker Quote Freshness & Price Authority Validation (FAIL-CLOSED)
+  const requireBrokerQuote = input.requireBrokerQuote !== false;
+  if (!brokerQuote) {
+    if (requireBrokerQuote) {
+      return {
+        valid: false,
+        state: 'STALE_PRICE',
+        statusLabel: 'PROTECTION INVALID / EXECUTION LOCKED',
+        reasons: [`Authoritative broker quote is missing for ${symbol}. Execution locked (fail-closed).`]
+      };
+    }
+  } else {
     if (brokerQuote.freshness === 'SESSION_CLOSED') {
       return {
         valid: false,

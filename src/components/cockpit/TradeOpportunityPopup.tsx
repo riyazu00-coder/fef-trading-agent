@@ -196,7 +196,7 @@ export const TradeOpportunityPopup: React.FC = () => {
     <div
       onMouseEnter={() => setIsPaused(true)}
       onMouseLeave={() => setIsPaused(false)}
-      className="fixed bottom-6 right-6 z-50 max-w-md w-full animate-slide-up font-sans transition-all select-none"
+      className="fixed bottom-3 left-3 right-3 sm:left-auto sm:bottom-6 sm:right-6 z-50 w-auto sm:w-[min(28rem,calc(100vw-3rem))] max-w-md animate-slide-up font-sans transition-all select-none"
       role="alert"
     >
       <div className="relative rounded-2xl ghost-glass-panel-elevated p-4 shadow-[0_16px_50px_rgba(0,0,0,0.7),0_0_30px_rgba(34,211,238,0.2)] border border-cyan-400/40 overflow-hidden bg-[#050b18]/95 backdrop-blur-xl">
@@ -318,7 +318,7 @@ export const TradeOpportunityPopup: React.FC = () => {
           </div>
 
           {/* Evidence Trust & Actionability Safety Strip */}
-          <div className="flex items-center justify-between p-1.5 rounded-lg bg-black/50 border border-white/10 font-mono text-[10px]">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 p-1.5 rounded-lg bg-black/50 border border-white/10 font-mono text-[10px]">
             <div className="flex items-center space-x-1.5">
               <span className="text-gray-400">Evidence Trust:</span>
               <span className={`font-bold ${evidenceTrust >= 60 ? 'text-emerald-400' : 'text-amber-400'}`}>
@@ -378,8 +378,8 @@ export const TradeOpportunityPopup: React.FC = () => {
         </div>
 
         {/* Action Controls & Safety Notice */}
-        <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2">
-          <div className="flex items-center space-x-1.5 text-[9.5px] text-gray-400 font-mono">
+        <div className="mt-3 pt-2.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center space-x-1.5 text-[9.5px] text-gray-400 font-mono min-w-0 flex-1">
             <svg className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
             </svg>
@@ -392,16 +392,16 @@ export const TradeOpportunityPopup: React.FC = () => {
             </span>
           </div>
 
-          <div className="flex items-center space-x-2 font-mono">
+          <div className="flex items-center space-x-2 font-mono flex-shrink-0 ml-auto">
             <button
               onClick={handleDismiss}
-              className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs transition-colors cursor-pointer border border-white/10"
+              className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white text-xs transition-colors cursor-pointer border border-white/10 whitespace-nowrap"
             >
               DISMISS
             </button>
             <button
               onClick={handleViewAnalysis}
-              className={`px-3.5 py-1.5 rounded-lg text-white font-black text-xs transition-all cursor-pointer border flex items-center space-x-1 ${
+              className={`px-3 py-1.5 rounded-lg text-white font-black text-xs transition-all cursor-pointer border flex items-center space-x-1 whitespace-nowrap ${
                 isActionable
                   ? 'bg-gradient-to-r from-emerald-500 via-teal-600 to-cyan-500 hover:from-emerald-400 hover:to-teal-500 shadow-[0_0_15px_rgba(52,211,153,0.5)] border-emerald-400/60'
                   : 'bg-gradient-to-r from-cyan-500 via-blue-600 to-cyan-500 hover:from-cyan-400 hover:to-blue-500 shadow-[0_0_15px_rgba(0,240,255,0.4)] border-cyan-300/50'

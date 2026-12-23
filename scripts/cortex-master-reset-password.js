@@ -81,7 +81,7 @@ async function main() {
   console.log('===============================================================\n');
 
   // 1. Verify an active Master exists
-  const master = licenseService.getMasterAccount();
+  const master = await licenseService.getMasterAccount();
   if (!master) {
     console.error('❌ ERROR: No active MASTER account exists.');
     console.error('   Please create a Master account first:');
@@ -134,7 +134,7 @@ async function main() {
   }
 
   // 4. Perform password update
-  const res = licenseService.resetMasterPassword(newPassword);
+  const res = await licenseService.resetMasterPassword(newPassword);
   if (!res.success) {
     console.error(`\n❌ Failed to reset Master password: ${res.error}\n`);
     process.exit(1);

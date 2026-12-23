@@ -7,59 +7,95 @@ import {
   LICENSE_CONFIG,
 } from './license-types';
 import { hashLicenseKey, generateLicenseKey } from './device-identity';
-import { licenseStore } from './license-store';
+import { AuditActor, AuditEventType, getLicenseRepository } from './storage';
 import { signTokenPayload } from './local-token-manager';
+import { requireStrongSecret, isForbiddenDefaultPassword, timingSafeStringEqual } from '../security/env-secrets';
+
+/**
+ * Resolves expiresInDays consistently across license creation paths:
+ * - undefined | null | 0 => null (lifetime license, preserving existing semantics)
+ * - finite positive/negative number => nowMs + days * 86_400_000
+ * - NaN / Infinity => throws INVALID_EXPIRY_DAYS (fail-closed)
+ */
+export function resolveLicenseExpiresAt(expiresInDays?: number | null, nowMs: number = Date.now()): number | null {
+  if (expiresInDays === undefined || expiresInDays === null || expiresInDays === 0) {
+    return null;
+  }
+  if (typeof expiresInDays !== 'number' || !Number.isFinite(expiresInDays)) {
+    throw new Error('INVALID_EXPIRY_DAYS');
+  }
+  return nowMs + expiresInDays * 24 * 60 * 60 * 1000;
+}
 
 export class LicenseService {
   /**
-   * Admin: Create a new cryptographically random license key and store its hash
+   * Admin: Create a new cryptographically random license key and store its hash only.
+   * Retries on astronomically rare key-hash collision.
    */
-  public createLicense(params: {
-    customerName?: string;
-    customerEmail?: string;
-    expiresInDays?: number;
-    notes?: string;
-  }): { licenseKey: string; record: LicenseRecord } {
-    const rawKey = generateLicenseKey();
-    const keyHash = hashLicenseKey(rawKey);
-    const prefix = rawKey.substring(0, 8); // e.g. "FEF-A1B2"
-    const licenseId = `lic_${crypto.randomBytes(8).toString('hex')}`;
+  public async createLicense(
+    params: {
+      customerName?: string;
+      customerEmail?: string;
+      expiresInDays?: number;
+      notes?: string;
+    },
+    actor?: AuditActor
+  ): Promise<{ licenseKey: string; record: LicenseRecord }> {
+    const repo = getLicenseRepository();
     const now = Date.now();
-    const expiresAt = params.expiresInDays ? now + params.expiresInDays * 24 * 60 * 60 * 1000 : null;
+    const expiresAt = resolveLicenseExpiresAt(params.expiresInDays, now);
 
-    const record: LicenseRecord = {
-      licenseId,
-      licenseKeyHash: keyHash,
-      licenseKeyPrefix: prefix,
-      status: 'ACTIVE',
-      maxDevices: LICENSE_CONFIG.MAX_DEVICES_PER_LICENSE,
-      activatedDeviceHash: null,
-      activatedAt: null,
-      lastValidatedAt: null,
-      customerName: params.customerName,
-      customerEmail: params.customerEmail,
-      createdAt: now,
-      expiresAt,
-      notes: params.notes,
-    };
-
-    const created = licenseStore.createLicense(record);
-    return { licenseKey: rawKey, record: created };
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const rawKey = generateLicenseKey();
+      const keyHash = hashLicenseKey(rawKey);
+      const prefix = rawKey.substring(0, 8);
+      const record: LicenseRecord = {
+        licenseId: crypto.randomUUID(),
+        licenseKeyHash: keyHash,
+        licenseKeyPrefix: prefix,
+        status: 'ACTIVE',
+        maxDevices: LICENSE_CONFIG.MAX_DEVICES_PER_LICENSE,
+        activatedDeviceHash: null,
+        activatedAt: null,
+        lastValidatedAt: null,
+        customerName: params.customerName,
+        customerEmail: params.customerEmail,
+        createdAt: now,
+        expiresAt,
+        notes: params.notes,
+      };
+      try {
+        const created = await repo.createLicense(record, actor);
+        return { licenseKey: rawKey, record: created };
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if ((msg.includes('DUPLICATE_LICENSE') || msg.includes('DUPLICATE_LICENSE_KEY_HASH')) && attempt < 4) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('LICENSE_GENERATION_COLLISION_EXHAUSTED');
   }
 
   /**
-   * Activate license on a device
+   * Atomically activate license on a device (1/1 slot enforcement).
    */
-  public activate(
+  public async activate(
     rawLicenseKey: string,
-    deviceFingerprint: string
-  ): { success: boolean; token?: ActivationTokenPayload; error?: string; message?: string } {
+    deviceFingerprint: string,
+    actor?: AuditActor
+  ): Promise<{ success: boolean; token?: ActivationTokenPayload; error?: string; message?: string }> {
     if (!rawLicenseKey || !LICENSE_CONFIG.LICENSE_KEY_REGEX.test(rawLicenseKey.trim().toUpperCase())) {
-      return { success: false, error: 'LICENSE_INVALID', message: 'License key format is invalid. Expected format: FEF-XXXX-XXXX-XXXX-XXXX' };
+      return {
+        success: false,
+        error: 'LICENSE_INVALID',
+        message: 'License key format is invalid. Expected format: FEF-XXXX-XXXX-XXXX-XXXX',
+      };
     }
 
     const keyHash = hashLicenseKey(rawLicenseKey);
-    const result = licenseStore.atomicActivate(keyHash, deviceFingerprint);
+    const result = await getLicenseRepository().activateLicenseAtomic(keyHash, deviceFingerprint, actor);
 
     if (!result.success || !result.record) {
       if (result.error === 'LICENSE_ALREADY_ACTIVATED_ON_ANOTHER_DEVICE') {
@@ -91,13 +127,12 @@ export class LicenseService {
   }
 
   /**
-   * Validate existing token against server record
+   * Validate existing token against durable repository and persist lastValidatedAt.
    */
-  public validate(
+  public async validate(
     token: ActivationTokenPayload,
     currentDeviceFingerprint: string
-  ): LicenseValidationResult {
-    // 1. Device fingerprint mismatch check
+  ): Promise<LicenseValidationResult> {
     if (token.deviceFingerprint !== currentDeviceFingerprint) {
       return {
         valid: false,
@@ -107,90 +142,63 @@ export class LicenseService {
       };
     }
 
-    // 2. Fetch server record
-    const record = licenseStore.getByLicenseId(token.licenseId);
-    if (!record) {
+    const result = await getLicenseRepository().validateLicenseAtomic(token.licenseId, currentDeviceFingerprint);
+    if (!result.valid) {
+      return {
+        valid: false,
+        status: result.status,
+        code: result.code as any,
+        message: `License validation failed: ${result.code}`,
+      };
+    }
+
+    // Defense-in-depth: confirm token licenseKeyHash matches the stored license record
+    if (
+      !result.record ||
+      typeof token.licenseKeyHash !== 'string' ||
+      !timingSafeStringEqual(token.licenseKeyHash, result.record.licenseKeyHash)
+    ) {
       return {
         valid: false,
         status: 'UNLICENSED',
         code: 'LICENSE_INVALID',
-        message: 'License record not found.',
+        message: 'License token hash does not match the authoritative license record.',
       };
     }
-
-    // 3. Verify server device binding
-    if (record.activatedDeviceHash !== currentDeviceFingerprint) {
-      return {
-        valid: false,
-        status: record.status,
-        code: 'LICENSE_ALREADY_ACTIVATED_ON_ANOTHER_DEVICE',
-        message: 'License has been migrated or activated on another computer.',
-      };
-    }
-
-    // 4. Status checks
-    if (record.status === 'REVOKED') {
-      return {
-        valid: false,
-        status: 'REVOKED',
-        code: 'LICENSE_REVOKED',
-        message: 'This license has been revoked by the administrator.',
-      };
-    }
-
-    if (record.status === 'SUSPENDED') {
-      return {
-        valid: false,
-        status: 'SUSPENDED',
-        code: 'LICENSE_SUSPENDED',
-        message: 'This license has been temporarily suspended.',
-      };
-    }
-
-    if (record.expiresAt && Date.now() > record.expiresAt) {
-      return {
-        valid: false,
-        status: 'EXPIRED',
-        code: 'LICENSE_EXPIRED',
-        message: 'This license has expired.',
-      };
-    }
-
-    // Update lastValidatedAt on server
-    record.lastValidatedAt = Date.now();
 
     return {
       valid: true,
       status: 'ACTIVE',
       code: 'LICENSE_VALID',
       message: 'License is valid and authorized for this computer.',
-      licenseId: record.licenseId,
-      customerName: record.customerName,
-      expiresAt: record.expiresAt,
+      licenseId: result.record?.licenseId,
+      customerName: result.record?.customerName,
+      expiresAt: result.record?.expiresAt,
     };
   }
 
-  /**
-   * Admin actions
-   */
-  public suspendLicense(licenseId: string): LicenseRecord | null {
-    return licenseStore.updateStatus(licenseId, 'SUSPENDED');
+  public async suspendLicense(licenseId: string, actor?: AuditActor): Promise<LicenseRecord | null> {
+    return getLicenseRepository().setLicenseStatus(licenseId, 'SUSPENDED', actor);
   }
 
-  public revokeLicense(licenseId: string): LicenseRecord | null {
-    return licenseStore.updateStatus(licenseId, 'REVOKED');
+  public async revokeLicense(licenseId: string, actor?: AuditActor): Promise<LicenseRecord | null> {
+    return getLicenseRepository().setLicenseStatus(licenseId, 'REVOKED', actor);
   }
 
-  public activateLicenseAdmin(licenseId: string): LicenseRecord | null {
-    return licenseStore.updateStatus(licenseId, 'ACTIVE');
+  public async activateLicenseAdmin(licenseId: string, actor?: AuditActor): Promise<LicenseRecord | null> {
+    return getLicenseRepository().setLicenseStatus(licenseId, 'ACTIVE', actor);
   }
 
-  public resetDeviceActivation(licenseId: string): LicenseRecord | null {
-    return licenseStore.resetDeviceActivation(licenseId);
+  public async resetDeviceActivation(licenseId: string, actor?: AuditActor): Promise<LicenseRecord | null> {
+    return getLicenseRepository().resetDeviceBinding(licenseId, actor);
   }
 
-  public listLicenses(): LicenseRecord[] {
-    return licenseStore.getAllLicenses();
+  public async listLicenses(): Promise<LicenseRecord[]> {
+    return getLicenseRepository().getAllLicenses();
+  }
+
+  public async getAuditLog(limit: number = 100, eventType?: AuditEventType | null) {
+    return getLicenseRepository().getAuditLog(limit, eventType ?? null);
   }
 
   // ==========================================
@@ -198,18 +206,10 @@ export class LicenseService {
   // ==========================================
 
   public hashPassword(password: string): string {
-    let salt = (process.env.FEF_MEMBER_SALT || 'FEF_CORTEX_MEMBER_AUTH_SALT_V1').trim();
-    if ((salt.startsWith('"') && salt.endsWith('"')) || (salt.startsWith("'") && salt.endsWith("'"))) {
-      salt = salt.slice(1, -1).trim();
-    }
-    return crypto.createHmac('sha256', salt || 'FEF_CORTEX_MEMBER_AUTH_SALT_V1').update(password).digest('hex');
+    const salt = requireStrongSecret('FEF_MEMBER_SALT', { minLength: 16 });
+    return crypto.createHmac('sha256', salt).update(password).digest('hex');
   }
 
-  /**
-   * Validate Master username format:
-   * Letters, numbers, underscore, period allowed. Must contain at least 1 letter or number.
-   * Length between 3 and 30 characters.
-   */
   public validateUsernameFormat(username: string): { valid: boolean; error?: string } {
     if (!username || typeof username !== 'string') {
       return { valid: false, error: 'Username is required.' };
@@ -218,21 +218,12 @@ export class LicenseService {
     if (clean.length < 3 || clean.length > 30) {
       return { valid: false, error: 'Username must be between 3 and 30 characters.' };
     }
-    const usernameRegex = /^[a-zA-Z0-9_.]+$/;
-    if (!usernameRegex.test(clean)) {
+    if (!/^[a-zA-Z0-9_.]+$/.test(clean)) {
       return { valid: false, error: 'Username may only contain letters, numbers, underscore (_), and period (.).' };
     }
     return { valid: true };
   }
 
-  /**
-   * Strict Master Password Policy:
-   * - minimum 12 characters
-   * - at least 1 uppercase letter
-   * - at least 1 lowercase letter
-   * - at least 1 number
-   * - at least 1 special character
-   */
   public validateMasterPasswordPolicy(password: string): { valid: boolean; error?: string } {
     if (!password || typeof password !== 'string') {
       return { valid: false, error: 'Password is required.' };
@@ -240,72 +231,133 @@ export class LicenseService {
     if (password.length < 12) {
       return { valid: false, error: 'Master password must be at least 12 characters long.' };
     }
-    if (!/[A-Z]/.test(password)) {
-      return { valid: false, error: 'Master password must contain at least 1 uppercase letter.' };
-    }
-    if (!/[a-z]/.test(password)) {
-      return { valid: false, error: 'Master password must contain at least 1 lowercase letter.' };
-    }
-    if (!/[0-9]/.test(password)) {
-      return { valid: false, error: 'Master password must contain at least 1 number.' };
-    }
+    if (!/[A-Z]/.test(password)) return { valid: false, error: 'Master password must contain at least 1 uppercase letter.' };
+    if (!/[a-z]/.test(password)) return { valid: false, error: 'Master password must contain at least 1 lowercase letter.' };
+    if (!/[0-9]/.test(password)) return { valid: false, error: 'Master password must contain at least 1 number.' };
     if (!/[!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?`~]/.test(password)) {
       return { valid: false, error: 'Master password must contain at least 1 special character.' };
     }
     return { valid: true };
   }
 
-  public registerMember(params: {
+  /**
+   * Atomically creates a member and (optionally) a linked 1-device license key.
+   * Enforces single active MASTER account and prevents orphaned licenses.
+   */
+  public async createMemberWithLicense(params: {
     email: string;
     password: string;
     name: string;
     username?: string | null;
     role?: 'MASTER' | 'MEMBER';
-    assignedLicenseId?: string;
+    assignedLicenseId?: string | null;
+    autoCreateLicense?: boolean;
+    expiresInDays?: number;
     mustChangePassword?: boolean;
-  }): MemberRecord {
-    const memberId = params.role === 'MASTER' ? `master_${crypto.randomBytes(6).toString('hex')}` : `mem_${crypto.randomBytes(8).toString('hex')}`;
+    notes?: string;
+    actor?: AuditActor;
+  }): Promise<{
+    success: boolean;
+    member?: MemberRecord;
+    license?: LicenseRecord | null;
+    licenseKey?: string | null;
+    error?: string;
+  }> {
+    const role = params.role || 'MEMBER';
     const passwordHash = this.hashPassword(params.password);
-    const member: MemberRecord = {
-      memberId,
+    let generatedLicenseKey: string | null = null;
+    let newLicenseSpec: {
+      licenseKeyHash: string;
+      licenseKeyPrefix: string;
+      expiresAt: number | null;
+      notes?: string;
+    } | null = null;
+
+    if (role === 'MEMBER' && !params.assignedLicenseId && params.autoCreateLicense) {
+      generatedLicenseKey = generateLicenseKey();
+      const expiresAt = resolveLicenseExpiresAt(params.expiresInDays, Date.now());
+      newLicenseSpec = {
+        licenseKeyHash: hashLicenseKey(generatedLicenseKey),
+        licenseKeyPrefix: generatedLicenseKey.substring(0, 8),
+        expiresAt,
+        notes: params.notes,
+      };
+    }
+
+    const res = await getLicenseRepository().createMemberWithLicenseAtomic({
       email: params.email.trim().toLowerCase(),
       username: params.username ? params.username.trim().toLowerCase() : null,
       passwordHash,
       name: params.name.trim(),
-      role: params.role || 'MEMBER',
-      status: 'ACTIVE',
+      role,
       mustChangePassword: params.mustChangePassword ?? false,
-      assignedLicenseId: params.role === 'MASTER' ? null : (params.assignedLicenseId || null),
-      createdAt: Date.now(),
-      lastLoginAt: null,
-    };
-    return licenseStore.createMember(member);
-  }
+      assignLicenseId: role === 'MASTER' ? null : (params.assignedLicenseId || null),
+      newLicense: newLicenseSpec,
+      actor: params.actor,
+    });
 
-  public authenticateMember(identifier: string, password: string): MemberRecord | null {
-    const member = licenseStore.getMemberByIdentifier(identifier);
-    if (!member) return null;
-    if (member.status === 'SUSPENDED') return null; // Suspended accounts cannot login
-    const computedHash = this.hashPassword(password);
-    if (crypto.timingSafeEqual(Buffer.from(member.passwordHash, 'utf8'), Buffer.from(computedHash, 'utf8'))) {
-      licenseStore.updateLastLogin(member.memberId);
-      return licenseStore.getMemberById(member.memberId);
+    if (!res.success) {
+      return { success: false, error: res.error };
     }
-    return null;
+
+    return {
+      success: true,
+      member: res.member,
+      license: res.license ?? null,
+      licenseKey: generatedLicenseKey,
+    };
   }
 
-  public changeMemberPassword(
-    identifier: string, // memberId, email, or username
+  public async registerMember(params: {
+    email: string;
+    password: string;
+    name: string;
+    username?: string | null;
+    role?: 'MASTER' | 'MEMBER';
+    assignedLicenseId?: string | null;
+    mustChangePassword?: boolean;
+    actor?: AuditActor;
+  }): Promise<MemberRecord> {
+    const res = await this.createMemberWithLicense({
+      ...params,
+      autoCreateLicense: false,
+    });
+    if (!res.success || !res.member) {
+      throw new Error(res.error || 'MEMBER_REGISTRATION_FAILED');
+    }
+    return res.member;
+  }
+
+  public async authenticateMember(identifier: string, password: string): Promise<MemberRecord | null> {
+    const repo = getLicenseRepository();
+    const member = await repo.getMemberByIdentifier(identifier);
+    if (!member || member.status === 'SUSPENDED') return null;
+
+    const computedHash = this.hashPassword(password);
+    const a = Buffer.from(member.passwordHash, 'utf8');
+    const b = Buffer.from(computedHash, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return null;
+    }
+
+    await repo.updateLastLogin(member.memberId);
+    return repo.getMemberById(member.memberId);
+  }
+
+  public async changeMemberPassword(
+    identifier: string,
     oldPassword: string,
     newPassword: string
-  ): { success: boolean; member?: MemberRecord; message?: string } {
-    const member = identifier.startsWith('mem_') || identifier.startsWith('master_')
-      ? licenseStore.getMemberById(identifier)
-      : licenseStore.getMemberByIdentifier(identifier);
+  ): Promise<{ success: boolean; member?: MemberRecord; message?: string }> {
+    const repo = getLicenseRepository();
+    const member =
+      (await repo.getMemberById(identifier)) || (await repo.getMemberByIdentifier(identifier));
     if (!member) return { success: false, message: 'Member not found.' };
 
     const oldHash = this.hashPassword(oldPassword);
-    if (!crypto.timingSafeEqual(Buffer.from(member.passwordHash, 'utf8'), Buffer.from(oldHash, 'utf8'))) {
+    const a = Buffer.from(member.passwordHash, 'utf8');
+    const b = Buffer.from(oldHash, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       return { success: false, message: 'Current password incorrect.' };
     }
 
@@ -314,21 +366,26 @@ export class LicenseService {
     }
 
     const newHash = this.hashPassword(newPassword);
-    const updated = licenseStore.updateMemberPassword(member.memberId, newHash, false);
+    const updated = await repo.updateMemberPassword(member.memberId, newHash, false, {
+      actorMemberId: member.memberId,
+      actorType: member.role === 'MASTER' ? 'MASTER' : 'MEMBER',
+    });
     return { success: true, member: updated || undefined, message: 'Password updated successfully.' };
   }
 
-  public resetMemberTemporaryPassword(
-    identifier: string // memberId or email
-  ): { success: boolean; tempPassword?: string; member?: MemberRecord; message?: string } {
+  public async resetMemberTemporaryPassword(
+    identifier: string,
+    actor?: AuditActor
+  ): Promise<{ success: boolean; tempPassword?: string; member?: MemberRecord; message?: string }> {
+    const repo = getLicenseRepository();
     const member = identifier.includes('@')
-      ? licenseStore.getMemberByEmail(identifier)
-      : licenseStore.getMemberById(identifier);
+      ? await repo.getMemberByEmail(identifier)
+      : await repo.getMemberById(identifier);
     if (!member) return { success: false, message: 'Member not found.' };
 
     const tempPassword = this.generateTemporaryPassword();
     const tempHash = this.hashPassword(tempPassword);
-    const updated = licenseStore.updateMemberPassword(member.memberId, tempHash, true);
+    const updated = await repo.updateMemberPassword(member.memberId, tempHash, true, actor);
 
     return {
       success: true,
@@ -348,160 +405,165 @@ export class LicenseService {
     return result;
   }
 
-  public getMasterAccount(): MemberRecord | null {
-    const all = licenseStore.getAllMembers();
-    return all.find(m => m.role === 'MASTER' && m.status === 'ACTIVE') || null;
+  public async getMasterAccount(): Promise<MemberRecord | null> {
+    const all = await getLicenseRepository().getAllMembers();
+    return all.find((m) => m.role === 'MASTER' && m.status === 'ACTIVE') || null;
   }
 
-  public getAllMasterAccounts(): MemberRecord[] {
-    const all = licenseStore.getAllMembers();
-    return all.filter(m => m.role === 'MASTER');
+  public async getAllMasterAccounts(): Promise<MemberRecord[]> {
+    const all = await getLicenseRepository().getAllMembers();
+    return all.filter((m) => m.role === 'MASTER');
   }
 
-  public createMasterAccount(params: {
+  public async createMasterAccount(params: {
     name: string;
     username: string;
     email: string;
     password: string;
-  }): { success: boolean; member?: MemberRecord; error?: string } {
-    // 1. Check duplicate master account
-    const existingMaster = this.getMasterAccount();
+  }): Promise<{ success: boolean; member?: MemberRecord; error?: string }> {
+    const existingMaster = await this.getMasterAccount();
     if (existingMaster) {
       return {
         success: false,
-        error: `An active MASTER account already exists (${existingMaster.username || existingMaster.email}). Use 'npm run cortex:master:reset-password' to update credentials or manage the existing account.`
+        error: `An active MASTER account already exists (${existingMaster.username || existingMaster.email}).`,
       };
     }
 
-    // 2. Validate username format
     const usernameValidation = this.validateUsernameFormat(params.username);
-    if (!usernameValidation.valid) {
-      return { success: false, error: usernameValidation.error };
-    }
+    if (!usernameValidation.valid) return { success: false, error: usernameValidation.error };
 
-    // 3. Validate email
     const cleanEmail = params.email.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
       return { success: false, error: 'A valid email address is required.' };
     }
 
-    // 4. Validate password policy
     const passwordValidation = this.validateMasterPasswordPolicy(params.password);
-    if (!passwordValidation.valid) {
-      return { success: false, error: passwordValidation.error };
-    }
+    if (!passwordValidation.valid) return { success: false, error: passwordValidation.error };
 
-    // 5. Check uniqueness
-    if (licenseStore.getMemberByUsername(params.username)) {
-      return { success: false, error: `Username '${params.username.trim().toLowerCase()}' is already registered.` };
-    }
-    if (licenseStore.getMemberByEmail(cleanEmail)) {
-      return { success: false, error: `Email '${cleanEmail}' is already registered.` };
-    }
+    const res = await this.createMemberWithLicense({
+      name: params.name.trim(),
+      username: params.username.trim().toLowerCase(),
+      email: cleanEmail,
+      password: params.password,
+      role: 'MASTER',
+      mustChangePassword: false,
+      actor: { actorType: 'SYSTEM', reason: 'MASTER_BOOTSTRAP' },
+    });
 
-    // 6. Register Master record
-    try {
-      const created = this.registerMember({
-        name: params.name.trim(),
-        username: params.username.trim().toLowerCase(),
-        email: cleanEmail,
-        password: params.password,
-        role: 'MASTER',
-        mustChangePassword: false,
-      });
-      return { success: true, member: created };
-    } catch (err: any) {
-      return { success: false, error: err.message || 'Failed to create Master record.' };
+    if (!res.success || !res.member) {
+      return { success: false, error: res.error || 'Failed to create Master record.' };
     }
+    return { success: true, member: res.member };
   }
 
-  public resetMasterPassword(newPassword: string): { success: boolean; member?: MemberRecord; error?: string } {
-    const master = this.getMasterAccount();
+  public async resetMasterPassword(newPassword: string): Promise<{ success: boolean; member?: MemberRecord; error?: string }> {
+    const master = await this.getMasterAccount();
     if (!master) {
-      return { success: false, error: 'No active Master account exists to reset. Run cortex:master:create first.' };
+      return { success: false, error: 'No active Master account exists to reset.' };
     }
 
     const passwordValidation = this.validateMasterPasswordPolicy(newPassword);
-    if (!passwordValidation.valid) {
-      return { success: false, error: passwordValidation.error };
-    }
+    if (!passwordValidation.valid) return { success: false, error: passwordValidation.error };
 
     const newHash = this.hashPassword(newPassword);
-    const updated = licenseStore.updateMemberPassword(master.memberId, newHash, false);
+    const updated = await getLicenseRepository().updateMemberPassword(master.memberId, newHash, false, {
+      actorMemberId: master.memberId,
+      actorType: 'MASTER',
+      reason: 'CLI_RESET',
+    });
     return { success: true, member: updated || undefined };
   }
 
-  public bootstrapMasterAccount(email?: string, password?: string, name?: string): MemberRecord {
-    const existing = this.getMasterAccount();
+  public async bootstrapMasterAccount(email?: string, password?: string, name?: string): Promise<MemberRecord> {
+    const existing = await this.getMasterAccount();
     if (existing) return existing;
+    if (!email || typeof email !== 'string' || !email.includes('@')) {
+      throw new Error('BOOTSTRAP_EMAIL_REQUIRED: Valid master email is required to bootstrap MASTER account.');
+    }
+    if (!password || typeof password !== 'string' || isForbiddenDefaultPassword(password)) {
+      throw new Error('BOOTSTRAP_PASSWORD_REQUIRED: Explicit strong non-default password is required to bootstrap MASTER account.');
+    }
+    const passwordCheck = this.validateMasterPasswordPolicy(password);
+    if (!passwordCheck.valid) {
+      throw new Error(passwordCheck.error || 'BOOTSTRAP_PASSWORD_WEAK');
+    }
     return this.registerMember({
-      email: email || 'master@feftrading.com',
+      email: email.trim().toLowerCase(),
       username: 'master',
-      password: password || 'MasterPassword123!',
+      password,
       name: name || 'Master Administrator',
       role: 'MASTER',
       mustChangePassword: false,
+      actor: { actorType: 'SYSTEM', reason: 'MASTER_BOOTSTRAP' },
     });
   }
 
-  public deleteMember(memberId: string): boolean {
-    return licenseStore.deleteMember(memberId);
+  public async deleteMember(memberId: string, actor?: AuditActor): Promise<boolean> {
+    return getLicenseRepository().deleteMember(memberId, actor);
   }
 
-  public getMemberById(memberId: string): MemberRecord | null {
-    return licenseStore.getMemberById(memberId);
+  public async getMemberById(memberId: string): Promise<MemberRecord | null> {
+    return getLicenseRepository().getMemberById(memberId);
   }
 
-  public getMemberByEmail(email: string): MemberRecord | null {
-    return licenseStore.getMemberByEmail(email);
+  public async getMemberByEmail(email: string): Promise<MemberRecord | null> {
+    return getLicenseRepository().getMemberByEmail(email);
   }
 
-  public getMemberByUsername(username: string): MemberRecord | null {
-    return licenseStore.getMemberByUsername(username);
+  public async getMemberByUsername(username: string): Promise<MemberRecord | null> {
+    return getLicenseRepository().getMemberByUsername(username);
   }
 
-  public getMemberByIdentifier(identifier: string): MemberRecord | null {
-    return licenseStore.getMemberByIdentifier(identifier);
+  public async getMemberByIdentifier(identifier: string): Promise<MemberRecord | null> {
+    return getLicenseRepository().getMemberByIdentifier(identifier);
   }
 
-  public assignLicenseToMember(memberId: string, licenseId: string | null): MemberRecord | null {
-    return licenseStore.assignLicenseToMember(memberId, licenseId);
+  public async assignLicenseToMember(
+    memberId: string,
+    licenseId: string | null,
+    actor?: AuditActor
+  ): Promise<{ success: boolean; member?: MemberRecord; error?: string }> {
+    return getLicenseRepository().assignLicenseAtomic(memberId, licenseId, actor);
   }
 
-  public getLicenseForMember(memberId: string): LicenseRecord | null {
-    const member = licenseStore.getMemberById(memberId);
+  public async getLicenseForMember(memberId: string): Promise<LicenseRecord | null> {
+    const repo = getLicenseRepository();
+    const member = await repo.getMemberById(memberId);
     if (!member || !member.assignedLicenseId) return null;
-    return licenseStore.getByLicenseId(member.assignedLicenseId);
+    return repo.getLicenseById(member.assignedLicenseId);
   }
 
-  /**
-   * Bind the current device to the member's assigned license (Slot 0/1 -> 1/1)
-   */
-  public authorizeMemberDevice(
+  public async authorizeMemberDevice(
     memberId: string,
     deviceFingerprint: string
-  ): { success: boolean; token?: ActivationTokenPayload; error?: string; message?: string } {
-    const member = licenseStore.getMemberById(memberId);
+  ): Promise<{ success: boolean; token?: ActivationTokenPayload; error?: string; message?: string }> {
+    const repo = getLicenseRepository();
+    const member = await repo.getMemberById(memberId);
     if (!member) {
       return { success: false, error: 'MEMBER_NOT_FOUND', message: 'Member profile not found.' };
     }
-
+    if (member.status === 'SUSPENDED') {
+      return { success: false, error: 'MEMBER_SUSPENDED', message: 'Member account is suspended.' };
+    }
     if (!member.assignedLicenseId) {
-      return { success: false, error: 'NO_LICENSE_ASSIGNED', message: 'No active license assigned to this member. Contact administrator.' };
+      return { success: false, error: 'NO_LICENSE_ASSIGNED', message: 'No active license assigned to this member.' };
     }
 
-    const license = licenseStore.getByLicenseId(member.assignedLicenseId);
+    const license = await repo.getLicenseById(member.assignedLicenseId);
     if (!license) {
       return { success: false, error: 'LICENSE_NOT_FOUND', message: 'Assigned license record not found.' };
     }
 
-    const result = licenseStore.atomicActivate(license.licenseKeyHash, deviceFingerprint);
+    const result = await repo.activateLicenseAtomic(license.licenseKeyHash, deviceFingerprint, {
+      actorMemberId: memberId,
+      actorType: 'MEMBER',
+    });
     if (!result.success || !result.record) {
       if (result.error === 'LICENSE_ALREADY_ACTIVATED_ON_ANOTHER_DEVICE') {
         return {
           success: false,
           error: result.error,
-          message: 'License is already active on another computer (1/1 device slots used). Contact administrator to reset device slot.',
+          message: 'License is already active on another computer (1/1 device slots used).',
         };
       }
       return {
@@ -528,14 +590,18 @@ export class LicenseService {
     };
   }
 
-  public suspendMember(memberId: string): MemberRecord | null {
-    return licenseStore.updateMemberStatus(memberId, 'SUSPENDED');
+  /**
+   * Transactionally suspends member AND their linked license (so existing
+   * activation tokens immediately stop validating).
+   */
+  public async suspendMember(memberId: string, actor?: AuditActor): Promise<MemberRecord | null> {
+    const res = await getLicenseRepository().suspendMemberWithLicenseAtomic(memberId, actor);
+    return res.success && res.member ? res.member : null;
   }
 
-  public reactivateMember(memberId: string): MemberRecord | null {
-    return licenseStore.updateMemberStatus(memberId, 'ACTIVE');
+  public async reactivateMember(memberId: string, actor?: AuditActor): Promise<MemberRecord | null> {
+    return getLicenseRepository().reactivateMember(memberId, actor);
   }
 }
 
 export const licenseService = new LicenseService();
-

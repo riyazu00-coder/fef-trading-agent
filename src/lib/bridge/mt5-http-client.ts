@@ -7,6 +7,8 @@
  * Defense-in-depth: Rejects all mutating commands with READ_ONLY_LOCK_ACTIVE.
  */
 
+import fs from 'fs';
+import path from 'path';
 import {
   BridgeCommand,
   BridgeConnectionState,
@@ -22,9 +24,10 @@ import {
   DemoExecutionResult
 } from './mt5-bridge-protocol';
 import { symbolDirectory } from './symbol-mapper';
-import { READ_ONLY_EXECUTION_ERROR, isMt5OrderTransportAllowed } from '../execution/execution-policy';
+import { READ_ONLY_EXECUTION_ERROR, CANONICAL_EXECUTION_MODE, isMt5OrderTransportAllowed } from '../execution/execution-policy';
 import { ConnectivityState, HEARTBEAT_FRESH_THRESHOLD_MS, HEARTBEAT_WARNING_THRESHOLD_MS, HEARTBEAT_EXPIRED_THRESHOLD_MS } from './connectivity-policy';
 import { telemetryRepository } from '../telemetry/telemetry-repository';
+import { RETIRED_UNIVERSAL_TOKEN, getIdentityFilePath } from './device-identity';
 
 export interface MT5HttpClientConfig {
   baseUrl: string;
@@ -36,7 +39,7 @@ export interface MT5HttpClientConfig {
 export const DEFAULT_HTTP_BRIDGE_CONFIG: MT5HttpClientConfig = {
   baseUrl: 'http://127.0.0.1:5556',
   token: (process.env.FEF_BRIDGE_TOKEN || '').trim(),
-  timeoutMs: 4000,
+  timeoutMs: 2000,
   magicNumber: 8882026,
 };
 
@@ -53,6 +56,69 @@ export class MT5HttpClient {
 
   public updateConfig(config: Partial<MT5HttpClientConfig>): void {
     this.config = { ...this.config, ...config };
+  }
+
+  /**
+   * Resolves the active local bridge authentication token without ever creating
+   * credentials as a side effect, logging token contents, or accepting empty/retired tokens.
+   * Precedence:
+   * 1. Explicit client config token (if non-empty and not retired)
+   * 2. process.env.FEF_BRIDGE_TOKEN (if non-empty and not retired)
+   * 3. .env.local FEF_BRIDGE_TOKEN (if non-empty and not retired)
+   * 4. Existing secure device-identity.json ($HOME/.fef/ or .bridge-runtime/)
+   */
+  private resolveBridgeToken(): string | null {
+    const isValidToken = (candidate: string | undefined | null): candidate is string => {
+      if (typeof candidate !== 'string') return false;
+      const trimmed = candidate.trim();
+      return trimmed.length >= 32 && trimmed !== RETIRED_UNIVERSAL_TOKEN;
+    };
+
+    if (isValidToken(this.config.token)) {
+      return this.config.token.trim();
+    }
+
+    const envToken = (process.env.FEF_BRIDGE_TOKEN || '').trim();
+    if (isValidToken(envToken)) {
+      return envToken;
+    }
+
+    try {
+      const envLocalPath = path.resolve(process.cwd(), '.env.local');
+      if (fs.existsSync(envLocalPath)) {
+        const content = fs.readFileSync(envLocalPath, 'utf8');
+        const match = content.match(/FEF_BRIDGE_TOKEN=["']?([^"'\r\n]+)["']?/);
+        if (match && isValidToken(match[1])) {
+          return match[1].trim();
+        }
+      }
+    } catch {
+      // Fail closed on read errors
+    }
+
+    const candidatePaths = [
+      getIdentityFilePath(),
+      path.resolve(process.cwd(), '.bridge-runtime', 'device-identity.json'),
+    ];
+    const seen = new Set<string>();
+
+    for (const filePath of candidatePaths) {
+      const normalized = path.resolve(filePath);
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+
+      try {
+        if (!fs.existsSync(normalized)) continue;
+        const parsed = JSON.parse(fs.readFileSync(normalized, 'utf8'));
+        if (parsed && isValidToken(parsed.bridgeToken)) {
+          return parsed.bridgeToken.trim();
+        }
+      } catch {
+        // Ignore unreadable/corrupt identity file and continue fail-closed
+      }
+    }
+
+    return null;
   }
 
   /**
@@ -78,16 +144,17 @@ export class MT5HttpClient {
       };
     }
 
-    // 2. Enforce configured local bridge authentication token (fail-closed, no public fallback)
-    if (!this.config.token || this.config.token === 'fef_local_bridge_token_v1') {
+    // 2. Enforce configured local bridge authentication token (fail-closed, no empty/public fallback)
+    const activeToken = this.resolveBridgeToken();
+    if (!activeToken) {
       return {
         reqId: `req-${Date.now()}`,
         command,
         success: false,
-        state: 'ERROR',
+        state: 'AUTH_FAILED',
         error: {
           code: 'BRIDGE_AUTH_NOT_CONFIGURED',
-          message: 'FEF_BRIDGE_TOKEN is unconfigured or uses retired public fallback. Fail-closed.'
+          message: 'Bridge authentication token is missing or invalid. Configure FEF_BRIDGE_TOKEN or provision device-identity.json. Fail-closed.'
         },
         timestamp: Date.now()
       };
@@ -95,30 +162,29 @@ export class MT5HttpClient {
 
     const startTime = Date.now();
     const reqId = `http-cmd-${startTime}`;
+    const controller = new AbortController();
+    const effectiveTimeout = command === 'PLACE_ORDER' ? Math.max(12000, this.config.timeoutMs) : this.config.timeoutMs;
+    const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
 
     try {
-      const controller = new AbortController();
-      const effectiveTimeout = command === 'PLACE_ORDER' ? Math.max(12000, this.config.timeoutMs) : this.config.timeoutMs;
-      const timeout = setTimeout(() => controller.abort(), effectiveTimeout);
-
       const res = await fetch(`${this.config.baseUrl}/api/command`, {
         method: 'POST',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${this.config.token}`,
-          'x-bridge-token': this.config.token,
+          'Authorization': `Bearer ${activeToken}`,
+          'x-bridge-token': activeToken,
         },
         body: JSON.stringify({
           reqId,
           command,
           symbol,
           params,
-          token: this.config.token,
+          token: activeToken,
         }),
         signal: controller.signal,
       });
 
-      clearTimeout(timeout);
       const localLatencyMs = Date.now() - startTime;
 
       if (!res.ok) {
@@ -126,7 +192,7 @@ export class MT5HttpClient {
           reqId,
           command,
           success: false,
-          state: 'ERROR',
+          state: res.status === 401 || res.status === 403 ? 'AUTH_FAILED' : 'ERROR',
           latencyMs: localLatencyMs,
           error: {
             code: `HTTP_${res.status}`,
@@ -159,6 +225,8 @@ export class MT5HttpClient {
         },
         timestamp: Date.now()
       };
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -219,12 +287,17 @@ export class MT5HttpClient {
           const isFresh = heartbeatAgeMs <= HEARTBEAT_FRESH_THRESHOLD_MS;
           const isDegraded = heartbeatAgeMs > HEARTBEAT_FRESH_THRESHOLD_MS && heartbeatAgeMs <= HEARTBEAT_WARNING_THRESHOLD_MS;
           const isExpired = heartbeatAgeMs > HEARTBEAT_EXPIRED_THRESHOLD_MS;
+          const eaHeartbeatFresh = !isExpired;
+          const terminalConnected = Boolean(hb.terminalConnected === true && eaHeartbeatFresh);
+          const mt5Connected = terminalConnected;
+          const liveQuotesAvailable = mt5Connected && Object.values(quotesDict).some(
+            (q) => q.bid > 0 && q.ask > 0 && (Date.now() - q.timestamp) <= 30_000
+          );
 
-          const mt5Connected = Boolean(hb.terminalConnected && !isExpired);
           const connState: BridgeConnectionState = !hb.terminalConnected
-            ? 'MT5_OFFLINE'
+            ? 'TERMINAL_DISCONNECTED'
             : isExpired
-            ? 'MT5_OFFLINE'
+            ? 'STALE'
             : isDegraded
             ? 'CONNECTED_DEGRADED'
             : 'CONNECTED_READ_ONLY';
@@ -237,15 +310,28 @@ export class MT5HttpClient {
             ? 'DEGRADED'
             : 'ONLINE';
 
+          const diagnosticReason = !hb.terminalConnected
+            ? 'MT5_TERMINAL_DISCONNECTED'
+            : isExpired
+            ? 'EA_HEARTBEAT_STALE'
+            : !liveQuotesAvailable
+            ? 'CONNECTED_NO_LIVE_QUOTES'
+            : 'LIVE_TELEMETRY_ACTIVE';
+
           return {
             success: true,
             transport: 'CLOUD_PERSISTENT_TELEMETRY',
             localBridge: (isExpired && heartbeatAgeMs > 60_000) ? 'OFFLINE' : 'ONLINE',
+            bridgeReachable: !(isExpired && heartbeatAgeMs > 60_000),
+            terminalConnected,
+            eaHeartbeatFresh,
+            liveQuotesAvailable,
+            diagnosticReason,
             mt5Connected,
             state: connState,
             connectionStatus,
-            mode: 'READ_ONLY',
-            operatingMode: hb.operatingMode || 'READ_ONLY',
+            mode: CANONICAL_EXECUTION_MODE,
+            operatingMode: CANONICAL_EXECUTION_MODE,
             heartbeatAgeMs,
             lastHeartbeat: hbRecord.capturedAt,
             heartbeatCount: hbRecord.sequence,
@@ -315,45 +401,116 @@ export class MT5HttpClient {
       }
     }
 
-    // 2. Local development: query local HTTP Bridge (:5556)
-    const startTime = Date.now();
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs);
+    // 2. Local development: query local HTTP Bridge (:5556) with fail-closed auth
+    const activeToken = this.resolveBridgeToken();
+    if (!activeToken) {
+      return {
+        success: false,
+        bridgeReachable: false,
+        localBridge: 'OFFLINE',
+        terminalConnected: false,
+        eaHeartbeatFresh: false,
+        liveQuotesAvailable: false,
+        mt5Connected: false,
+        operatingMode: CANONICAL_EXECUTION_MODE,
+        state: 'AUTH_FAILED',
+        diagnosticReason: 'BRIDGE_AUTH_NOT_CONFIGURED',
+        error: {
+          code: 'BRIDGE_AUTH_NOT_CONFIGURED',
+          message: 'Bridge authentication token is missing or invalid. Configure FEF_BRIDGE_TOKEN or provision device-identity.json.',
+        },
+        localBridgeLatencyMs: 0,
+      };
+    }
 
+    const startTime = Date.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs);
+    try {
       const res = await fetch(`${this.config.baseUrl}/api/status`, {
+        cache: 'no-store',
         headers: {
-          'Authorization': `Bearer ${this.config.token}`,
-          'x-bridge-token': this.config.token,
+          'Authorization': `Bearer ${activeToken}`,
+          'x-bridge-token': activeToken,
         },
         signal: controller.signal,
       });
 
-      clearTimeout(timeout);
       const localLatencyMs = Date.now() - startTime;
 
       if (res.ok) {
         const json = await res.json();
+        const bridgeReachable = typeof json.bridgeReachable === 'boolean'
+          ? json.bridgeReachable
+          : json.localBridge === 'ONLINE';
+        const eaHeartbeatFresh = typeof json.eaHeartbeatFresh === 'boolean'
+          ? json.eaHeartbeatFresh
+          : (typeof json.heartbeatAgeMs === 'number' && json.heartbeatAgeMs >= 0 && json.heartbeatAgeMs <= HEARTBEAT_EXPIRED_THRESHOLD_MS);
+        const terminalConnected = typeof json.terminalConnected === 'boolean'
+          ? Boolean(json.terminalConnected && eaHeartbeatFresh)
+          : Boolean(json.terminal?.terminalConnected === true && eaHeartbeatFresh);
+        const mt5Connected = Boolean(json.mt5Connected === true && terminalConnected && eaHeartbeatFresh);
+
         return {
           ...json,
+          bridgeReachable,
+          terminalConnected,
+          eaHeartbeatFresh,
+          liveQuotesAvailable: typeof json.liveQuotesAvailable === 'boolean' ? json.liveQuotesAvailable : false,
+          mt5Connected,
+          operatingMode: CANONICAL_EXECUTION_MODE,
+          diagnosticReason: json.diagnosticReason || (!eaHeartbeatFresh ? (json.lastHeartbeat ? 'EA_HEARTBEAT_STALE' : 'NO_EA_HEARTBEAT') : !terminalConnected ? 'MT5_TERMINAL_DISCONNECTED' : 'LIVE_TELEMETRY_ACTIVE'),
+          localBridgeLatencyMs: localLatencyMs,
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        return {
+          success: false,
+          bridgeReachable: true,
+          localBridge: 'ONLINE',
+          terminalConnected: false,
+          eaHeartbeatFresh: false,
+          liveQuotesAvailable: false,
+          mt5Connected: false,
+          operatingMode: CANONICAL_EXECUTION_MODE,
+          state: 'AUTH_FAILED',
+          diagnosticReason: 'BRIDGE_AUTH_REJECTED',
+          error: {
+            code: 'AUTH_FAILED',
+            message: `Local bridge rejected authentication (HTTP ${res.status}).`,
+          },
           localBridgeLatencyMs: localLatencyMs,
         };
       }
       return {
         success: false,
+        bridgeReachable: false,
         localBridge: 'OFFLINE',
+        terminalConnected: false,
+        eaHeartbeatFresh: false,
+        liveQuotesAvailable: false,
         mt5Connected: false,
+        operatingMode: CANONICAL_EXECUTION_MODE,
         state: 'BRIDGE_OFFLINE',
+        diagnosticReason: `BRIDGE_HTTP_${res.status}`,
         localBridgeLatencyMs: localLatencyMs,
       };
     } catch (err: any) {
       return {
         success: false,
+        bridgeReachable: false,
         localBridge: 'OFFLINE',
+        terminalConnected: false,
+        eaHeartbeatFresh: false,
+        liveQuotesAvailable: false,
         mt5Connected: false,
+        operatingMode: CANONICAL_EXECUTION_MODE,
         state: 'BRIDGE_OFFLINE',
+        diagnosticReason: err?.name === 'AbortError' ? 'BRIDGE_TIMEOUT' : 'BRIDGE_UNREACHABLE',
         localBridgeLatencyMs: Date.now() - startTime,
       };
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -499,28 +656,45 @@ export class MT5HttpClient {
       }
     }
 
-    // 2. Local development fallback to local HTTP Bridge
-    const startTime = Date.now();
+    // 2. Local development fallback to local HTTP Bridge (fail-closed auth)
+    const activeToken = this.resolveBridgeToken();
+    if (!activeToken) {
+      return {
+        success: false,
+        state: 'AUTH_FAILED',
+        symbol,
+        timeframe,
+        count: 0,
+        candles: [],
+        error: {
+          code: 'BRIDGE_AUTH_NOT_CONFIGURED',
+          message: 'Bridge authentication token is missing or invalid. Fail-closed.',
+        },
+      };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs);
       const res = await fetch(
         `${this.config.baseUrl}/api/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`,
         {
+          cache: 'no-store',
           headers: {
-            'Authorization': `Bearer ${this.config.token}`,
-            'x-bridge-token': this.config.token,
+            'Authorization': `Bearer ${activeToken}`,
+            'x-bridge-token': activeToken,
           },
           signal: controller.signal,
         }
       );
-      clearTimeout(timeout);
       if (res.ok) {
         return await res.json();
       }
-      return { success: false, state: 'UNAVAILABLE', symbol, timeframe, count: 0, candles: [], error: { code: 'BRIDGE_ERROR', message: `HTTP ${res.status}` } };
+      return { success: false, state: res.status === 401 || res.status === 403 ? 'AUTH_FAILED' : 'UNAVAILABLE', symbol, timeframe, count: 0, candles: [], error: { code: 'BRIDGE_ERROR', message: `HTTP ${res.status}` } };
     } catch (err: any) {
-      return { success: false, state: 'BRIDGE_OFFLINE', symbol, timeframe, count: 0, candles: [], error: { code: 'BRIDGE_OFFLINE', message: err?.message || 'Bridge unreachable' } };
+      return { success: false, state: 'BRIDGE_OFFLINE', symbol, timeframe, count: 0, candles: [], error: { code: err?.name === 'AbortError' ? 'BRIDGE_TIMEOUT' : 'BRIDGE_OFFLINE', message: err?.message || 'Bridge unreachable' } };
+    } finally {
+      clearTimeout(timeout);
     }
   }
 

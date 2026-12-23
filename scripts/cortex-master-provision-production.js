@@ -21,7 +21,47 @@ const crypto = require('crypto');
 const readline = require('readline');
 const { spawnSync } = require('child_process');
 
-const SALT = process.env.FEF_MEMBER_SALT || 'FEF_CORTEX_MEMBER_AUTH_SALT_V1';
+const FORBIDDEN_DEFAULT_SALTS = new Set([
+  'FEF_CORTEX_MEMBER_AUTH_SALT_V1',
+  'FEF_CORTEX_STABLE_DEVICE_SALT_V1',
+  'FEF_CORTEX_LOCAL_ACTIVATION_TOKEN_SECRET_V1',
+  'FEF_CORTEX_MEMBER_SESSION_SECRET_V1',
+  'fef_admin_secret_key_v1',
+  'fef_local_bridge_token_v1',
+  'MasterPassword123!',
+  'changeme',
+  'secret',
+  'password',
+]);
+
+function stripOuterQuotes(raw) {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function resolveMemberSalt(explicitSalt) {
+  const raw = explicitSalt !== undefined ? explicitSalt : process.env.FEF_MEMBER_SALT;
+  if (typeof raw !== 'string') {
+    throw new Error('SECRET_NOT_CONFIGURED: FEF_MEMBER_SALT must be explicitly set (minimum 16 characters). Fail-closed.');
+  }
+  const cleaned = stripOuterQuotes(raw);
+  if (!cleaned) {
+    throw new Error('SECRET_NOT_CONFIGURED: FEF_MEMBER_SALT is empty. Fail-closed.');
+  }
+  if (FORBIDDEN_DEFAULT_SALTS.has(cleaned) || /^(replace|generate|your_|todo|placeholder)/i.test(cleaned)) {
+    throw new Error('SECRET_DEFAULT_FORBIDDEN: FEF_MEMBER_SALT uses a forbidden default or placeholder value. Fail-closed.');
+  }
+  if (cleaned.length < 16) {
+    throw new Error('SECRET_TOO_WEAK: FEF_MEMBER_SALT must be at least 16 characters long. Fail-closed.');
+  }
+  return cleaned;
+}
 
 const MASTER_PROFILE = {
   name: 'riyas',
@@ -30,8 +70,9 @@ const MASTER_PROFILE = {
   memberId: 'master_89411f3884cc',
 };
 
-function hashPassword(password) {
-  return crypto.createHmac('sha256', SALT).update(password).digest('hex');
+function hashPassword(password, saltOverride) {
+  const salt = resolveMemberSalt(saltOverride);
+  return crypto.createHmac('sha256', salt).update(password).digest('hex');
 }
 
 function validateMasterPasswordPolicy(password) {
@@ -144,15 +185,15 @@ function setVercelEnvVar(name, value, isSensitive = false) {
     return true;
   } else {
     console.log('❌ FAILED');
-    const err = (result.stderr || result.stdout || '').trim();
-    if (err) {
-      console.error(`    Details: ${err.split('\n')[0]}`);
-    }
+    console.error(`    Details: Vercel CLI exited with status ${result.status ?? 'unknown'}.`);
     return false;
   }
 }
 
 async function main() {
+  // Fail closed BEFORE prompting for credentials or invoking Vercel CLI.
+  const activeSalt = resolveMemberSalt();
+
   console.log('===============================================================');
   console.log(' FEF CORTEX — MASTER PRODUCTION CREDENTIAL PROVISIONING        ');
   console.log('===============================================================');
@@ -206,7 +247,7 @@ async function main() {
     password = p1;
   }
 
-  const passwordHash = hashPassword(password);
+  const passwordHash = hashPassword(password, activeSalt);
 
   console.log('');
   console.log('---------------------------------------------------------------');
@@ -233,7 +274,7 @@ async function main() {
     const okName = setVercelEnvVar('FEF_MASTER_NAME', MASTER_PROFILE.name, false);
     const okId = setVercelEnvVar('FEF_MASTER_ID', MASTER_PROFILE.memberId, false);
     const okHash = setVercelEnvVar('FEF_MASTER_PASSWORD_HASH', passwordHash, true);
-    const okSalt = setVercelEnvVar('FEF_MEMBER_SALT', SALT, true);
+    const okSalt = setVercelEnvVar('FEF_MEMBER_SALT', activeSalt, true);
 
     console.log('');
     if (okUsername && okEmail && okName && okId && okHash && okSalt) {
@@ -263,6 +304,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  resolveMemberSalt,
   hashPassword,
   validateMasterPasswordPolicy,
   askHidden,

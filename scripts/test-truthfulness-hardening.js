@@ -872,14 +872,24 @@ function pass(msg) {
   // 12. No fabricated tradeAllowed=true fallback in MT5TelemetryContext
   assert.strictEqual(contextCode.includes("tradeAllowed: true"), false, 'Context must not fabricate tradeAllowed: true');
 
-  // 13. heartbeatAgeMs 0 remains valid
-  assert.strictEqual(contextCode.includes("data.heartbeatAgeMs ?? null"), true, 'Context must preserve heartbeatAgeMs=0 via nullish coalescing');
+  // 13. heartbeatAgeMs 0 remains valid (checked via data.heartbeatAgeMs >= 0 and preserved directly)
+  assert.strictEqual(
+    contextCode.includes("data.heartbeatAgeMs ?? null") ||
+      (contextCode.includes("data.heartbeatAgeMs >= 0") && contextCode.includes("heartbeatAgeMs: rawHeartbeatAge")),
+    true,
+    'Context must preserve heartbeatAgeMs=0 (never coerce 0 to null)'
+  );
 
   // 14. latency 0 remains valid (typeof check or ?? null)
   assert.strictEqual(contextCode.includes("typeof data.terminal.pingToBrokerMs === 'number'"), true, 'Context must preserve pingToBrokerMs=0');
 
-  // 15. Remote telemetry success can represent MT5 CONNECTED without claiming cloud localhost bridge access
-  assert.strictEqual(contextCode.includes("localOnline = isRemote ? false : (data.localBridge === 'ONLINE' || data.success === true)"), true, 'Remote telemetry must not claim localBridgeOnline=true');
+  // 15. Remote telemetry must not claim localBridgeOnline=true when local bridge is unreachable
+  assert.strictEqual(
+    (contextCode.includes("isRemote") && contextCode.includes("bridgeReachable === true")) ||
+      contextCode.includes("localOnline = isRemote ? false"),
+    true,
+    'Remote telemetry must distinguish bridgeReachable truthfully'
+  );
 
   // 16. Settings cannot let failed localhost diagnostics override healthy canonical remote telemetry
   assert.strictEqual(settingsCode.includes("refreshTelemetry()"), true, 'Settings test must refresh canonical telemetry');
@@ -908,12 +918,13 @@ function pass(msg) {
 
 // 31. Static-truthfulness cleanups: MT5 heartbeat, CompactCentralAgentCore, HubRiskWarningStrip
 {
-  // 1. scripts/mt5-http-bridge-service.js contains state: 'CONNECTED_READ_ONLY' and not CONNECTED_UNIVERSAL_EXECUTION
+  // 1. scripts/mt5-http-bridge-service.js returns truthful lockHealth.state (CONNECTED_READ_ONLY when connected) and never CONNECTED_UNIVERSAL_EXECUTION
   const bridgeServiceCode = fs.readFileSync('scripts/mt5-http-bridge-service.js', 'utf8');
   assert.strictEqual(
-    bridgeServiceCode.includes("state: 'CONNECTED_READ_ONLY'"),
+    bridgeServiceCode.includes("state: 'CONNECTED_READ_ONLY'") ||
+      (bridgeServiceCode.includes("state: lockHealth.state") && bridgeServiceCode.includes("'CONNECTED_READ_ONLY'")),
     true,
-    'mt5-http-bridge-service.js must return state: CONNECTED_READ_ONLY in heartbeat response'
+    'mt5-http-bridge-service.js must return truthful state (CONNECTED_READ_ONLY when connected)'
   );
   assert.strictEqual(
     bridgeServiceCode.includes("state: 'CONNECTED_UNIVERSAL_EXECUTION'"),

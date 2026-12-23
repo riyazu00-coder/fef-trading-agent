@@ -53,16 +53,16 @@ export const QuickScalpDock: React.FC<QuickScalpDockProps> = ({ className = '' }
   const isDemoAccount = accountTradeMode === 'DEMO';
   const isRealAccount = accountTradeMode === 'REAL';
 
-  // Can the current user execute trades?
-  // DEMO ACCOUNT: Allowed when connected to verified MT5 demo
-  // MASTER: Always authorized
-  // MEMBER: Authenticated + Active License + Device Authorized 1/1
+  // Can the current user execute trades? (NO demo-account bypass; strictly locked while READ_ONLY)
+  const isExecutionLocked = telemetry.operatingMode === 'READ_ONLY' || telemetry.readOnlyLockActive;
   const canExecute = Boolean(
-    isDemoAccount || isMaster || (isAuthenticated && license?.status === 'ACTIVE' && isDeviceAuthorized)
+    !isExecutionLocked &&
+    (isMaster || (isAuthenticated && license?.status === 'ACTIVE' && isDeviceAuthorized))
   );
 
-  // Canonical execution transport readiness
+  // Canonical execution transport readiness (MUST be false in READ_ONLY)
   const isExecutionTransportReady = Boolean(
+    !isExecutionLocked &&
     isMt5Connected &&
     (telemetry.localBridgeOnline || (telemetry as any).isRemote || telemetry.transport === 'REMOTE_RELAY' || telemetry.transport === 'CLOUD_PERSISTENT_TELEMETRY') &&
     telemetry.state !== 'MT5_OFFLINE'
@@ -623,24 +623,26 @@ export const QuickScalpDock: React.FC<QuickScalpDockProps> = ({ className = '' }
               )}
             </div>
 
-            {/* Micro Action Triggers: SELL & BUY */}
+            {/* Micro Action Triggers: SELL & BUY (STRICTLY DISABLED IN READ_ONLY) */}
             <div className="grid grid-cols-2 gap-1.5 pt-0.5">
               <button
                 onClick={() => handleInitiateOrder('SELL')}
-                disabled={(!canExecute && false) || (canExecute && !isExecutable) || !isSymbolMapped || !isExecutionTransportReady}
+                disabled={isExecutionLocked || !canExecute || !isExecutable || !isSymbolMapped || !isExecutionTransportReady}
                 className={`h-7 py-1 px-2 rounded-lg text-white font-bold text-[10px] transition-all shadow-[0_0_10px_rgba(244,63,94,0.3)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center space-x-1 ${
                   !canExecute
-                    ? 'bg-gradient-to-r from-rose-900/80 to-rose-800/80 hover:from-rose-800 hover:to-rose-700 border border-rose-500/40 text-rose-200'
+                    ? 'bg-gradient-to-r from-rose-900/80 to-rose-800/80 border border-rose-500/40 text-rose-200'
                     : 'bg-gradient-to-r from-rose-700 to-rose-600 hover:from-rose-600 hover:to-rose-500'
                 }`}
                 title={
-                  !isSymbolMapped
-                    ? `${activeSymbol} is not mapped or supported by current broker terminal`
-                    : !isExecutionTransportReady
-                    ? 'MT5 terminal or bridge is not connected'
-                    : canExecute
-                    ? (isExecutable ? `SELL ${activeSymbol} @ broker BID` : 'Market Session Closed')
-                    : 'Member Access Required — Sign in to use trading controls'
+                  isExecutionLocked
+                    ? 'READ ONLY — ORDER EXECUTION BLOCKED (Planning only)'
+                    : !isSymbolMapped
+                      ? `${activeSymbol} is not mapped or supported by current broker terminal`
+                      : !isExecutionTransportReady
+                        ? 'MT5 terminal or bridge is not connected'
+                        : canExecute
+                          ? (isExecutable ? `SELL ${activeSymbol} @ broker BID` : 'Market Session Closed')
+                          : 'Member Access & Active License Required'
                 }
               >
                 {!canExecute && <span className="text-[10px]">🔒</span>}
@@ -652,20 +654,22 @@ export const QuickScalpDock: React.FC<QuickScalpDockProps> = ({ className = '' }
 
               <button
                 onClick={() => handleInitiateOrder('BUY')}
-                disabled={(!canExecute && false) || (canExecute && !isExecutable) || !isSymbolMapped || !isExecutionTransportReady}
+                disabled={isExecutionLocked || !canExecute || !isExecutable || !isSymbolMapped || !isExecutionTransportReady}
                 className={`h-7 py-1 px-2 rounded-lg text-white font-bold text-[10px] transition-all shadow-[0_0_10px_rgba(16,185,129,0.3)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center space-x-1 ${
                   !canExecute
-                    ? 'bg-gradient-to-r from-emerald-900/80 to-emerald-800/80 hover:from-emerald-800 hover:to-emerald-700 border border-emerald-500/40 text-emerald-200'
+                    ? 'bg-gradient-to-r from-emerald-900/80 to-emerald-800/80 border border-emerald-500/40 text-emerald-200'
                     : 'bg-gradient-to-r from-emerald-700 to-emerald-600 hover:from-emerald-600 hover:to-emerald-500'
                 }`}
                 title={
-                  !isSymbolMapped
-                    ? `${activeSymbol} is not mapped or supported by current broker terminal`
-                    : !isExecutionTransportReady
-                    ? 'MT5 terminal or bridge is not connected'
-                    : canExecute
-                    ? (isExecutable ? `BUY ${activeSymbol} @ broker ASK` : 'Market Session Closed')
-                    : 'Member Access Required — Sign in to use trading controls'
+                  isExecutionLocked
+                    ? 'READ ONLY — ORDER EXECUTION BLOCKED (Planning only)'
+                    : !isSymbolMapped
+                      ? `${activeSymbol} is not mapped or supported by current broker terminal`
+                      : !isExecutionTransportReady
+                        ? 'MT5 terminal or bridge is not connected'
+                        : canExecute
+                          ? (isExecutable ? `BUY ${activeSymbol} @ broker ASK` : 'Market Session Closed')
+                          : 'Member Access & Active License Required'
                 }
               >
                 {!canExecute && <span className="text-[10px]">🔒</span>}
@@ -678,8 +682,8 @@ export const QuickScalpDock: React.FC<QuickScalpDockProps> = ({ className = '' }
 
             {/* Protective Footnote */}
             <div className="flex items-center justify-between text-[8px] text-gray-500 pt-0.5 border-t border-white/5">
-              <span>{canExecute ? 'ARMED: 1-CLICK GUARD' : 'VIEW ONLY • TRADING LOCKED'}</span>
-              <span className="text-cyan-400 font-mono">{canExecute ? 'MT5 DIRECT' : 'SIGN IN TO TRADE'}</span>
+              <span>{isExecutionLocked ? 'READ ONLY — ORDER EXECUTION BLOCKED' : canExecute ? 'CONFIRMED DISPATCH' : 'VIEW ONLY • TRADING LOCKED'}</span>
+              <span className="text-cyan-400 font-mono">{isExecutionLocked ? 'PLANNING ONLY' : canExecute ? 'LICENSED' : 'SIGN IN TO TRADE'}</span>
             </div>
           </div>
         </div>

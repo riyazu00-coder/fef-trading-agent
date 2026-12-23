@@ -177,17 +177,26 @@ async function runConnectivityAntiFlapTests() {
     assert(thirdFail.isMt5Connected === true, 'isMt5Connected still TRUE during 3rd retry');
     assert(thirdFail.consecutiveFailures === 3, 'consecutiveFailures incremented to 3');
 
-    // Fourth failure: grace period retries exhausted (consecutiveFailures >= 3)
-    const fourthFail = evaluateConnectivityStatus({
-      isAuthoritativeConnected: false,
-      heartbeatAgeMs: null,
-      previousState: thirdFail.state,
-      consecutiveFailures: thirdFail.consecutiveFailures,
-      timeSinceLastSuccessMs: 12000,
-    });
-    assert(fourthFail.state === 'OFFLINE', 'State transitions to OFFLINE after exceeding MAX_TRANSIENT_POLL_FAILURES (3 retries)');
-    assert(fourthFail.isMt5Connected === false, 'isMt5Connected is now false');
-    assert(fourthFail.isInGracePeriod === false, 'isInGracePeriod is false');
+    // Exhaust grace period retries (matches intentional MAX_TRANSIENT_POLL_FAILURES = 6 aligned with 20s warning threshold)
+    let currState = thirdFail.state;
+    let currFailures = thirdFail.consecutiveFailures;
+    let currMs = 12000;
+    let finalFail = thirdFail;
+    while (currFailures <= MAX_TRANSIENT_POLL_FAILURES) {
+      finalFail = evaluateConnectivityStatus({
+        isAuthoritativeConnected: false,
+        heartbeatAgeMs: null,
+        previousState: currState,
+        consecutiveFailures: currFailures,
+        timeSinceLastSuccessMs: currMs,
+      });
+      currState = finalFail.state;
+      currFailures = finalFail.consecutiveFailures;
+      currMs += 3000;
+    }
+    assert(finalFail.state === 'OFFLINE', `State transitions to OFFLINE after exceeding MAX_TRANSIENT_POLL_FAILURES (${MAX_TRANSIENT_POLL_FAILURES} retries)`);
+    assert(finalFail.isMt5Connected === false, 'isMt5Connected is now false');
+    assert(finalFail.isInGracePeriod === false, 'isInGracePeriod is false');
 
     // Immediate recovery when fresh telemetry arrives
     const recovery = evaluateConnectivityStatus({
@@ -358,17 +367,17 @@ async function runConnectivityAntiFlapTests() {
   }
 
   // -------------------------------------------------------------------------
-  // Scenario 11: Strict invariants: CANONICAL_EXECUTION_MODE = 'ARMED_WITH_CONFIRMATION', MT5_ORDER_TRANSPORT_ENABLED = true
+  // Scenario 11: Strict invariants — Canonical READ_ONLY Lock (Phase 5)
   // -------------------------------------------------------------------------
-  console.log('\n--- Test 11: Strict Invariants & Armed Execution Safety ---');
+  console.log('\n--- Test 11: Strict Invariants & READ_ONLY Execution Lock ---');
   {
-    assert(CANONICAL_EXECUTION_MODE === 'ARMED_WITH_CONFIRMATION', 'CANONICAL_EXECUTION_MODE is ARMED_WITH_CONFIRMATION');
-    assert(MT5_ORDER_TRANSPORT_ENABLED === true, 'MT5_ORDER_TRANSPORT_ENABLED is true');
-    assert(isMt5OrderTransportAllowed() === true, 'isMt5OrderTransportAllowed() returns true');
+    assert(CANONICAL_EXECUTION_MODE === 'READ_ONLY', 'CANONICAL_EXECUTION_MODE is READ_ONLY');
+    assert(MT5_ORDER_TRANSPORT_ENABLED === false, 'MT5_ORDER_TRANSPORT_ENABLED is false');
+    assert(isMt5OrderTransportAllowed() === false, 'isMt5OrderTransportAllowed() returns false');
     const perm = evaluateMt5ExecutionPermission();
-    assert(perm.allowed === true, 'evaluateMt5ExecutionPermission().allowed is true');
-    assert(perm.operatingMode === 'ARMED_WITH_CONFIRMATION', 'evaluateMt5ExecutionPermission().operatingMode is ARMED_WITH_CONFIRMATION');
-    assert(perm.error === null, 'Armed execution error is null');
+    assert(perm.allowed === false, 'evaluateMt5ExecutionPermission().allowed is false');
+    assert(perm.operatingMode === 'READ_ONLY', 'evaluateMt5ExecutionPermission().operatingMode is READ_ONLY');
+    assert(perm.error?.code === READ_ONLY_EXECUTION_ERROR.code, 'READ_ONLY error returned');
   }
 
   // -------------------------------------------------------------------------

@@ -10,6 +10,11 @@
  * 6. Execution invariants strictly locked: ORDERS SENT = 0.
  */
 
+import fs from 'fs';
+import path from 'path';
+import https from 'https';
+import http from 'http';
+import crypto from 'crypto';
 import { providerRegistry } from '../src/lib/providers/provider-registry';
 import { generateAssetIntelligence, AssetIntelligenceProfile, CandleBundle } from '../src/lib/agents/multi-asset-pipeline';
 import { evaluateOpportunityRadar, RadarOpportunityItem } from '../src/lib/radar/opportunity-radar-engine';
@@ -26,6 +31,77 @@ import { candidateIntakeCoordinator } from '../src/lib/telegram/candidate-intake
 import { CANONICAL_26_UNIVERSE, LocalMarketDataProvider } from '../src/lib/providers/local-market-data-provider';
 
 const MONITORED_SYMBOLS = [...CANONICAL_26_UNIVERSE];
+const WORKER_BOOT_ID = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(12).toString('hex');
+
+// Load .env.local without overriding existing env vars (zero secret logging)
+(function loadWorkerEnvLocal() {
+  try {
+    const envPath = path.resolve(__dirname, '../.env.local');
+    if (!fs.existsSync(envPath)) return;
+    const raw = fs.readFileSync(envPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('=')) continue;
+      const idx = trimmed.indexOf('=');
+      const k = trimmed.slice(0, idx).trim();
+      const v = trimmed.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+      if (!process.env[k]) process.env[k] = v;
+    }
+  } catch {}
+})();
+
+function publishRuntimeSnapshotToCloud(payload: Record<string, any>): Promise<number> {
+  return new Promise((resolve) => {
+    const secret = (process.env.FEF_TELEMETRY_DEVICE_SECRET || '').trim();
+    const deviceId = (process.env.FEF_TELEMETRY_DEVICE_ID || process.env.FEF_REMOTE_DEVICE_ID || '').trim();
+    const baseTarget = (process.env.FEF_CLOUD_TELEMETRY_URL || 'https://app.feftradingsolutions.com/api/telemetry/ingress').trim();
+    if (!secret || secret.length < 32 || !deviceId) return resolve(0);
+
+    let targetUrl: URL;
+    try {
+      const base = new URL(baseTarget);
+      targetUrl = new URL('/api/worker/runtime-ingress', base.origin);
+      if (targetUrl.protocol !== 'https:' && targetUrl.hostname !== '127.0.0.1' && targetUrl.hostname !== 'localhost') {
+        return resolve(0);
+      }
+    } catch {
+      return resolve(0);
+    }
+
+    const rawBody = JSON.stringify(payload);
+    const ts = String(Date.now());
+    const nonce = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+    const bodyHash = crypto.createHash('sha256').update(rawBody).digest('hex');
+    const canonical = ['POST', targetUrl.pathname, ts, nonce, bodyHash].join('\n');
+    const sig = crypto.createHmac('sha256', secret).update(canonical).digest('hex');
+
+    const client = targetUrl.protocol === 'https:' ? https : http;
+    const req = client.request(
+      targetUrl,
+      {
+        method: 'POST',
+        timeout: 4500,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(rawBody, 'utf8'),
+          'x-fef-device-id': deviceId,
+          'x-fef-timestamp': ts,
+          'x-fef-nonce': nonce,
+          'x-fef-signature': sig,
+          'x-fef-signature-version': 'v1',
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode || 0));
+      }
+    );
+    req.on('error', () => resolve(0));
+    req.on('timeout', () => { try { req.destroy(); } catch {} resolve(0); });
+    req.write(rawBody);
+    req.end();
+  });
+}
 
 export class BackgroundAutonomousWorker {
   private isRunning: boolean = false;
@@ -215,10 +291,24 @@ export class BackgroundAutonomousWorker {
         alertRecords
       );
 
+      // 6b. Push signed sanitized runtime snapshot to Cloud KV (non-blocking)
+      const cloudStatus = await publishRuntimeSnapshotToCloud({
+        workerBootId: WORKER_BOOT_ID,
+        lastCycle: this.cycleCount,
+        lastHeartbeat: iso,
+        status: 'ACTIVE',
+        healthyProvidersCount: healthyCount,
+        totalProvidersCount: healthReports.length,
+        monitoredAssetsCount: Object.keys(snapshots).length,
+        snapshots,
+        transitions: transitions.slice(0, 20),
+        recentAlerts: alertRecords.slice(0, 20),
+      });
+
       // 7. Structured Console Status
       if (this.cycleCount % 4 === 1 || newAlerts.length > 0) {
         console.log(
-          `[FEF CORTEX WORKER] Cycle #${this.cycleCount} @ ${iso} — Providers: ${healthyCount}/${healthReports.length} healthy. Monitored: ${MONITORED_SYMBOLS.length} assets. New Transitions: ${newAlerts.length}. Active Radar Candidates: ${radarOpportunities.length}.`
+          `[FEF CORTEX WORKER] Cycle #${this.cycleCount} @ ${iso} — Providers: ${healthyCount}/${healthReports.length} healthy. Monitored: ${MONITORED_SYMBOLS.length} assets. New Transitions: ${newAlerts.length}. Active Radar Candidates: ${radarOpportunities.length}. CloudRuntimeSync: HTTP ${cloudStatus || 'SKIP'}.`
         );
       }
     } catch (err) {

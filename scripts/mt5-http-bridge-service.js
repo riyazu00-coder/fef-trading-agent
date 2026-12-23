@@ -12,9 +12,33 @@
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 
 // Load device identity & secure token provisioning
 const { resolveActiveBridgeToken, RETIRED_UNIVERSAL_TOKEN } = require('./fef-device-identity');
+
+const ALLOWED_CORS_ORIGINS = new Set([
+  'http://127.0.0.1:3000',
+  'http://localhost:3000',
+]);
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getCorsHeaders(reqOrigin) {
+  const headers = { Vary: 'Origin' };
+  if (typeof reqOrigin === 'string' && ALLOWED_CORS_ORIGINS.has(reqOrigin)) {
+    headers['Access-Control-Allow-Origin'] = reqOrigin;
+    headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, x-bridge-token';
+  }
+  return headers;
+}
 
 const PORT = 5556;
 const HOST = '127.0.0.1';
@@ -26,12 +50,29 @@ if (!VALID_TOKEN || VALID_TOKEN === RETIRED_UNIVERSAL_TOKEN) {
   console.log(`[BRIDGE CONFIG] Active bridge authentication source: ${tokenResolution.source}`);
 }
 const HEARTBEAT_TIMEOUT_MS = 20000; // 20 seconds aligns with HEARTBEAT_EXPIRED_THRESHOLD_MS
+// Disconnect confirmation hysteresis (prevents single transient false heartbeat from flapping state to TERMINAL_DISCONNECTED)
+const DISCONNECT_CONFIRM_CONSECUTIVE_FALSE = Math.max(2, Number(process.env.FEF_DISCONNECT_CONFIRM_COUNT || 3));
+const DISCONNECT_CONFIRM_WINDOW_MS = Math.max(2000, Number(process.env.FEF_DISCONNECT_CONFIRM_MS || 6000));
+const DEBUG_HTTP = process.env.FEF_BRIDGE_DEBUG_HTTP === '1';
 const CANONICAL_EXECUTION_MODE = 'READ_ONLY';
 const MT5_ORDER_TRANSPORT_ENABLED = false;
 const GLOBAL_READ_ONLY_ERROR = {
   code: 'GLOBAL_READ_ONLY_LOCK',
   message: 'FEF CORTEX V1.1.2-S is READ_ONLY / TELEMETRY ONLY. All MT5 order transport is disabled.'
 };
+
+// Lightweight structured logger for connection, heartbeat, and quote latency events (never logs secrets)
+let lastLoggedBridgeState = null;
+let lastQuoteLatencyLogAt = 0;
+function logBridgeEvent(event, meta = {}) {
+  const entry = {
+    ts: new Date().toISOString(),
+    component: 'mt5-http-bridge',
+    event,
+    ...meta,
+  };
+  console.log(`[BRIDGE-EVENT] ${JSON.stringify(entry)}`);
+}
 
 // In-Memory Telemetry State & Demo Execution Queues
 const executedRequestIds = new Map();
@@ -41,8 +82,14 @@ const orderWaiters = new Map();
 const bridgeState = {
   serviceStartedAt: Date.now(),
   lastHeartbeat: 0,
+  lastQuotePushAt: 0,
+  lastQuoteIngestLatencyMs: null,
   heartbeatCount: 0,
   mt5Connected: false,
+  consecutiveTerminalFalseCount: 0,
+  firstTerminalFalseAt: 0,
+  everConfirmedConnected: false,
+  lastConfirmedConnectedAt: 0,
   operatingMode: 'READ_ONLY',
   transport: 'HTTP / WEBREQUEST',
   terminal: {
@@ -52,7 +99,7 @@ const bridgeState = {
     accountLogin: '00***00',
     currency: 'USD',
     magic: 8882026,
-    terminalConnected: true,
+    terminalConnected: false,
   },
   account: {
     maskedLogin: '00***00',
@@ -95,20 +142,20 @@ function maskAccount(login) {
 // Check if request is authenticated
 function isAuthorized(req, bodyObj) {
   // Fail-closed: Missing token or retired public fallback can never authorize
-  if (!VALID_TOKEN || VALID_TOKEN === 'fef_local_bridge_token_v1') {
+  if (!VALID_TOKEN || timingSafeEqualStr(VALID_TOKEN, RETIRED_UNIVERSAL_TOKEN)) {
     return false;
   }
 
   const authHeader = req.headers['authorization'];
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const bearer = authHeader.slice(7).trim();
-    if (bearer === VALID_TOKEN) return true;
+    if (timingSafeEqualStr(bearer, VALID_TOKEN)) return true;
   }
 
   const customHeader = req.headers['x-bridge-token'];
-  if (customHeader && customHeader.trim() === VALID_TOKEN) return true;
+  if (customHeader && timingSafeEqualStr(customHeader.trim(), VALID_TOKEN)) return true;
 
-  if (bodyObj && bodyObj.token && bodyObj.token === VALID_TOKEN) return true;
+  if (bodyObj && typeof bodyObj.token === 'string' && timingSafeEqualStr(bodyObj.token, VALID_TOKEN)) return true;
 
   // For localhost GET requests from Next.js server actions
   const ip = req.socket.remoteAddress;
@@ -142,14 +189,15 @@ function readJsonBody(req) {
       const buffer = Buffer.concat(chunks);
       const rawContentLength = req.headers['content-length'];
 
-      // Diagnostic logging of byte structure (without logging secrets)
-      const lastBytes = [];
-      const inspectCount = Math.min(4, buffer.length);
-      for (let i = buffer.length - inspectCount; i < buffer.length; i++) {
-        lastBytes.push('0x' + buffer[i].toString(16).padStart(2, '0'));
+      // Diagnostic logging of byte structure (gated by FEF_BRIDGE_DEBUG_HTTP=1 to avoid hot-path stdout overhead)
+      if (DEBUG_HTTP) {
+        const lastBytes = [];
+        const inspectCount = Math.min(4, buffer.length);
+        for (let i = buffer.length - inspectCount; i < buffer.length; i++) {
+          lastBytes.push('0x' + buffer[i].toString(16).padStart(2, '0'));
+        }
+        console.log(`[FEF-HTTP-DEBUG] received content-length=${rawContentLength || 'chunked'} | byte length=${buffer.length} | last 4 bytes=[${lastBytes.join(', ')}]`);
       }
-
-      console.log(`[FEF-HTTP-DEBUG] received content-length=${rawContentLength || 'chunked'} | byte length=${buffer.length} | last 4 bytes=[${lastBytes.join(', ')}]`);
 
       let str = buffer.toString('utf8');
 
@@ -179,23 +227,118 @@ function readJsonBody(req) {
   });
 }
 
-// Send JSON response helper
+// Send JSON response helper (CORS restricted strictly to trusted localhost origins via res._fefOrigin)
 function sendJson(res, statusCode, data) {
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-bridge-token',
+    ...getCorsHeaders(res._fefOrigin),
     'Cache-Control': 'no-cache, no-store',
   });
   res.end(body);
 }
 
 // Heartbeat liveness check
-function isHeartbeatFresh() {
+function isHeartbeatFresh(nowMs = Date.now()) {
   if (!bridgeState.lastHeartbeat) return false;
-  return (Date.now() - bridgeState.lastHeartbeat) < HEARTBEAT_TIMEOUT_MS;
+  return (nowMs - bridgeState.lastHeartbeat) < HEARTBEAT_TIMEOUT_MS;
+}
+
+// Authoritative Bridge Health & Terminal Connectivity Evaluator
+// Strictly separates local HTTP bridge reachability from MT5 terminal connectivity,
+// EA heartbeat freshness, and live Bid/Ask quote availability.
+function evaluateBridgeHealth(nowMs = Date.now()) {
+  const eaHeartbeatFresh = isHeartbeatFresh(nowMs);
+  const lastReportedTerminalConnected = bridgeState.terminal.terminalConnected === true;
+  const terminalConnected = Boolean(eaHeartbeatFresh && lastReportedTerminalConnected);
+  const mt5Connected = terminalConnected;
+  const operatingMode = getAuthoritativeOperatingMode();
+  const heartbeatAgeMs = bridgeState.lastHeartbeat ? Math.max(0, nowMs - bridgeState.lastHeartbeat) : null;
+
+  // Dynamically evaluate freshness for all quotes at query time
+  const enrichedQuotes = {};
+  let liveQuotesCount = 0;
+  let staleQuotesCount = 0;
+  for (const [key, quote] of Object.entries(bridgeState.quotes)) {
+    if (quote) {
+      const evalResult = evaluateQuoteFreshness(quote.canonicalSymbol || key, quote, nowMs);
+      const enriched = {
+        ...quote,
+        freshness: evalResult.freshness,
+        isStale: evalResult.isStale,
+        ageMs: evalResult.ageMs,
+        freshnessReason: evalResult.reason,
+      };
+      enrichedQuotes[key] = enriched;
+      if (
+        evalResult.freshness === 'FRESH' &&
+        !evalResult.isStale &&
+        Number(quote.bid) > 0 &&
+        Number(quote.ask) > 0
+      ) {
+        liveQuotesCount++;
+      } else if (evalResult.isStale) {
+        staleQuotesCount++;
+      }
+    }
+  }
+
+  const liveQuotesAvailable = mt5Connected && liveQuotesCount > 0;
+
+  let diagnosticReason;
+  let state;
+  let disconnectPending = false;
+  if (!bridgeState.lastHeartbeat) {
+    diagnosticReason = 'NO_EA_HEARTBEAT';
+    state = 'BRIDGE_ONLINE_NO_EA';
+  } else if (!eaHeartbeatFresh) {
+    diagnosticReason = 'EA_HEARTBEAT_STALE';
+    state = 'STALE';
+  } else if (!lastReportedTerminalConnected) {
+    const falseDurationMs = bridgeState.firstTerminalFalseAt > 0
+      ? Math.max(0, nowMs - bridgeState.firstTerminalFalseAt)
+      : 0;
+    const isTransientDisconnect = Boolean(
+      bridgeState.everConfirmedConnected &&
+      bridgeState.consecutiveTerminalFalseCount > 0 &&
+      bridgeState.consecutiveTerminalFalseCount < DISCONNECT_CONFIRM_CONSECUTIVE_FALSE &&
+      falseDurationMs < DISCONNECT_CONFIRM_WINDOW_MS
+    );
+    if (isTransientDisconnect) {
+      disconnectPending = true;
+      diagnosticReason = 'TERMINAL_DISCONNECT_PENDING_CONFIRMATION';
+      state = 'CONNECTION_UNSTABLE';
+    } else {
+      diagnosticReason = 'MT5_TERMINAL_DISCONNECTED';
+      state = 'TERMINAL_DISCONNECTED';
+    }
+  } else if (!liveQuotesAvailable) {
+    diagnosticReason = 'CONNECTED_NO_LIVE_QUOTES';
+    state = operatingMode === 'DEMO_EXECUTION' ? 'CONNECTED_DEMO_EXECUTION' : 'CONNECTED_READ_ONLY';
+  } else {
+    diagnosticReason = 'LIVE_TELEMETRY_ACTIVE';
+    state = operatingMode === 'DEMO_EXECUTION' ? 'CONNECTED_DEMO_EXECUTION' : 'CONNECTED_READ_ONLY';
+  }
+
+  return {
+    bridgeReachable: true,
+    terminalConnected,
+    lastReportedTerminalConnected,
+    eaHeartbeatFresh,
+    liveQuotesAvailable,
+    liveQuotesCount,
+    staleQuotesCount,
+    mt5Connected,
+    operatingMode,
+    diagnosticReason,
+    state,
+    disconnectPending,
+    consecutiveTerminalFalseCount: bridgeState.consecutiveTerminalFalseCount,
+    disconnectConfirmThreshold: DISCONNECT_CONFIRM_CONSECUTIVE_FALSE,
+    disconnectConfirmWindowMs: DISCONNECT_CONFIRM_WINDOW_MS,
+    heartbeatAgeMs,
+    enrichedQuotes,
+  };
 }
 
 // Authoritative Single-Source Operating Mode
@@ -370,13 +513,16 @@ function validateCandles(candles, timeframe) {
 
 // HTTP Request Handler
 async function handleHttpRequest(req, res) {
-  // CORS Preflight
+  const reqOrigin = req.headers?.origin;
+  res._fefOrigin = reqOrigin;
+
+  // CORS Preflight (strictly restricted to trusted localhost origins)
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-bridge-token',
-    });
+    if (reqOrigin && !ALLOWED_CORS_ORIGINS.has(reqOrigin)) {
+      res.writeHead(403, { Vary: 'Origin' });
+      return res.end();
+    }
+    res.writeHead(204, getCorsHeaders(reqOrigin));
     return res.end();
   }
 
@@ -414,9 +560,9 @@ async function handleHttpRequest(req, res) {
   // 1. POST /mt5/heartbeat (From FEF_HTTP_Bridge.mq5)
   // =========================================================================
   if (req.method === 'POST' && urlPath === '/mt5/heartbeat') {
-    bridgeState.lastHeartbeat = Date.now();
+    const now = Date.now();
+    bridgeState.lastHeartbeat = now;
     bridgeState.heartbeatCount++;
-    bridgeState.mt5Connected = true;
 
     if (body.terminalBuild) bridgeState.terminal.build = Number(body.terminalBuild);
     if (body.accountLogin) bridgeState.terminal.accountLogin = maskAccount(body.accountLogin);
@@ -424,20 +570,61 @@ async function handleHttpRequest(req, res) {
     if (body.server) bridgeState.terminal.server = String(body.server);
     if (body.accountCurrency) bridgeState.terminal.currency = String(body.accountCurrency);
     if (body.magic) bridgeState.terminal.magic = Number(body.magic);
-    if (typeof body.terminalConnected === 'boolean') bridgeState.terminal.terminalConnected = body.terminalConnected;
+
+    // Fail-closed: Never assume MT5 terminal is connected on heartbeat alone.
+    // Respect explicit boolean body.terminalConnected; default false if absent/invalid.
+    const reportedTerminalConnected = typeof body.terminalConnected === 'boolean'
+      ? body.terminalConnected
+      : false;
+    bridgeState.terminal.terminalConnected = reportedTerminalConnected;
+    if (reportedTerminalConnected) {
+      bridgeState.consecutiveTerminalFalseCount = 0;
+      bridgeState.firstTerminalFalseAt = 0;
+      bridgeState.everConfirmedConnected = true;
+      bridgeState.lastConfirmedConnectedAt = now;
+    } else {
+      bridgeState.consecutiveTerminalFalseCount += 1;
+      if (bridgeState.firstTerminalFalseAt === 0) {
+        bridgeState.firstTerminalFalseAt = now;
+      }
+    }
 
     bridgeState.operatingMode = CANONICAL_EXECUTION_MODE;
     bridgeState.account.operatingMode = CANONICAL_EXECUTION_MODE;
 
-    if (bridgeState.heartbeatCount % 30 === 1) {
-      console.log(`[FEF-HTTP] MT5 heartbeat received from ${bridgeState.terminal.broker} build ${bridgeState.terminal.build} (${bridgeState.terminal.accountLogin}) | Mode: ${bridgeState.operatingMode}`);
+    const health = evaluateBridgeHealth(now);
+    bridgeState.mt5Connected = health.mt5Connected;
+
+    if (lastLoggedBridgeState !== health.state) {
+      logBridgeEvent(
+        health.mt5Connected ? 'EA_CONNECTED' : 'EA_STATE_CHANGED',
+        {
+          prevState: lastLoggedBridgeState,
+          state: health.state,
+          reason: health.diagnosticReason,
+          broker: bridgeState.terminal.broker,
+          build: bridgeState.terminal.build,
+          account: bridgeState.terminal.accountLogin,
+          mode: bridgeState.operatingMode,
+          heartbeatCount: bridgeState.heartbeatCount,
+        }
+      );
+      lastLoggedBridgeState = health.state;
+    } else if (bridgeState.heartbeatCount % 60 === 1) {
+      logBridgeEvent('HEARTBEAT_SUMMARY', {
+        state: health.state,
+        heartbeatCount: bridgeState.heartbeatCount,
+        liveQuotesCount: health.liveQuotesCount,
+        staleQuotesCount: health.staleQuotesCount,
+        mode: bridgeState.operatingMode,
+      });
     }
 
     let pendingOrder = null;
     let has_orders = false;
     let orders = [];
 
-    if (pendingOrdersQueue.length > 0) {
+    if (health.mt5Connected && pendingOrdersQueue.length > 0) {
       pendingOrder = pendingOrdersQueue.shift();
       has_orders = true;
       const cmd = (pendingOrder.direction === 'BUY' || pendingOrder.orderType === 'BUY') ? 0 : 1;
@@ -463,7 +650,13 @@ async function handleHttpRequest(req, res) {
 
     return sendJson(res, 200, {
       success: true,
-      state: 'CONNECTED',
+      state: health.mt5Connected ? 'CONNECTED' : 'TERMINAL_DISCONNECTED',
+      bridgeReachable: true,
+      terminalConnected: health.terminalConnected,
+      eaHeartbeatFresh: health.eaHeartbeatFresh,
+      liveQuotesAvailable: health.liveQuotesAvailable,
+      mt5Connected: health.mt5Connected,
+      diagnosticReason: health.diagnosticReason,
       serverTime: new Date().toISOString(),
       mode: bridgeState.operatingMode,
       operatingMode: bridgeState.operatingMode,
@@ -658,14 +851,21 @@ async function handleHttpRequest(req, res) {
   // 3. POST /mt5/quote (From FEF_HTTP_Bridge.mq5)
   // =========================================================================
   if (req.method === 'POST' && urlPath === '/mt5/quote') {
+    const t0 = Date.now();
     const quoteList = Array.isArray(body.quotes) ? body.quotes : (Array.isArray(body) ? body : []);
-    const now = Date.now();
+    const now = t0;
+    let maxQuoteAgeMs = 0;
+    let staleInBatch = 0;
 
     for (const q of quoteList) {
       if (q && (q.canonicalSymbol || q.brokerSymbol)) {
         const canonical = q.canonicalSymbol || q.brokerSymbol;
         const qTimestamp = q.timestamp || (q.time ? new Date(q.time).getTime() : now);
         const evalResult = evaluateQuoteFreshness(canonical, { ...q, timestamp: qTimestamp }, now);
+        if (Number.isFinite(evalResult.ageMs) && evalResult.ageMs > maxQuoteAgeMs) {
+          maxQuoteAgeMs = evalResult.ageMs;
+        }
+        if (evalResult.isStale) staleInBatch++;
 
         const storedQuote = {
           canonicalSymbol: canonical,
@@ -690,7 +890,19 @@ async function handleHttpRequest(req, res) {
       }
     }
 
-    return sendJson(res, 200, { success: true, storedQuotes: quoteList.length });
+    bridgeState.lastQuotePushAt = now;
+    bridgeState.lastQuoteIngestLatencyMs = Math.max(0, Date.now() - t0);
+    if (now - lastQuoteLatencyLogAt >= 60000 || staleInBatch > 0) {
+      lastQuoteLatencyLogAt = now;
+      logBridgeEvent(staleInBatch > 0 ? 'QUOTE_STALE_DETECTED' : 'QUOTE_LATENCY', {
+        storedQuotes: quoteList.length,
+        staleInBatch,
+        maxQuoteAgeMs: Number.isFinite(maxQuoteAgeMs) ? maxQuoteAgeMs : null,
+        ingestLatencyMs: bridgeState.lastQuoteIngestLatencyMs,
+      });
+    }
+
+    return sendJson(res, 200, { success: true, storedQuotes: quoteList.length, staleInBatch });
   }
 
   // =========================================================================
@@ -894,46 +1106,41 @@ async function handleHttpRequest(req, res) {
   // 8. GET /api/status or GET /mt5/status (Query from Next.js API / Website)
   // =========================================================================
   if (req.method === 'GET' && (urlPath === '/api/status' || urlPath === '/mt5/status' || urlPath === '/')) {
-    const isConnected = isHeartbeatFresh();
-    const ageMs = bridgeState.lastHeartbeat ? (Date.now() - bridgeState.lastHeartbeat) : null;
     const now = Date.now();
-
-    const effectiveMode = getAuthoritativeOperatingMode();
+    const health = evaluateBridgeHealth(now);
+    const effectiveMode = health.operatingMode;
     bridgeState.operatingMode = effectiveMode;
+    bridgeState.mt5Connected = health.mt5Connected;
     if (bridgeState.account) {
       bridgeState.account.operatingMode = effectiveMode;
     }
 
-    // Dynamically evaluate freshness for all quotes at query time
-    const enrichedQuotes = {};
-    for (const [key, quote] of Object.entries(bridgeState.quotes)) {
-      if (quote) {
-        const evalResult = evaluateQuoteFreshness(quote.canonicalSymbol || key, quote, now);
-        enrichedQuotes[key] = {
-          ...quote,
-          freshness: evalResult.freshness,
-          isStale: evalResult.isStale,
-          ageMs: evalResult.ageMs,
-          freshnessReason: evalResult.reason,
-        };
-      }
-    }
+    const enrichedQuotes = health.enrichedQuotes;
 
     return sendJson(res, 200, {
       success: true,
       transport: 'HTTP / WEBREQUEST',
       localBridge: 'ONLINE',
-      mt5Connected: isConnected,
-      state: isConnected ? (effectiveMode === 'DEMO_EXECUTION' ? 'CONNECTED_DEMO_EXECUTION' : 'CONNECTED_READ_ONLY') : 'MT5_OFFLINE',
+      bridgeReachable: health.bridgeReachable,
+      terminalConnected: health.terminalConnected,
+      eaHeartbeatFresh: health.eaHeartbeatFresh,
+      liveQuotesAvailable: health.liveQuotesAvailable,
+      diagnosticReason: health.diagnosticReason,
+      mt5Connected: health.mt5Connected,
+      state: health.state,
+      disconnectPending: health.disconnectPending,
+      consecutiveTerminalFalseCount: health.consecutiveTerminalFalseCount,
       mode: effectiveMode,
       operatingMode: effectiveMode,
-      heartbeatAgeMs: ageMs,
+      heartbeatAgeMs: health.heartbeatAgeMs,
       lastHeartbeat: bridgeState.lastHeartbeat ? new Date(bridgeState.lastHeartbeat).toISOString() : null,
       heartbeatCount: bridgeState.heartbeatCount,
       host: HOST,
       port: PORT,
       terminal: {
         ...bridgeState.terminal,
+        terminalConnected: health.terminalConnected,
+        lastReportedConnected: health.lastReportedTerminalConnected,
         operatingMode: effectiveMode,
       },
       account: bridgeState.account ? {
@@ -943,6 +1150,10 @@ async function handleHttpRequest(req, res) {
       activePositionsCount: bridgeState.positions.length,
       activeOrdersCount: bridgeState.orders.length,
       quotesAvailable: Object.keys(enrichedQuotes).length,
+      liveQuotesCount: health.liveQuotesCount,
+      staleQuotesCount: health.staleQuotesCount,
+      lastQuotePushAt: bridgeState.lastQuotePushAt ? new Date(bridgeState.lastQuotePushAt).toISOString() : null,
+      lastQuoteIngestLatencyMs: bridgeState.lastQuoteIngestLatencyMs,
       quotes: enrichedQuotes,
       positions: bridgeState.positions,
       orders: bridgeState.orders,
@@ -964,19 +1175,15 @@ async function handleHttpRequest(req, res) {
     const reqId = params.requestId || body.requestId || body.reqId || params.reqId || `cmd-${Date.now()}`;
 
     const mutatingCommands = ['PLACE_ORDER', 'MODIFY_ORDER', 'CANCEL_ORDER', 'CLOSE_POSITION', 'CLOSE_ALL', 'DELETE_ORDER'];
-    const isTransportAllowed = Boolean(
-      MT5_ORDER_TRANSPORT_ENABLED ||
-      params.allowOrderDispatch ||
-      body.allowOrderDispatch ||
-      params.orderTransportEnabled ||
-      body.orderTransportEnabled
-    );
+    // Canonical READ_ONLY enforcement: caller payloads cannot bypass MT5_ORDER_TRANSPORT_ENABLED.
+    const isTransportAllowed = Boolean(MT5_ORDER_TRANSPORT_ENABLED);
     if (!isTransportAllowed && mutatingCommands.includes(command)) {
+      const lockHealth = evaluateBridgeHealth(Date.now());
       return sendJson(res, 200, {
         reqId,
         command,
         success: false,
-        state: 'CONNECTED_READ_ONLY',
+        state: lockHealth.state,
         operatingMode: CANONICAL_EXECUTION_MODE,
         error: GLOBAL_READ_ONLY_ERROR,
         timestamp: Date.now(),
@@ -1362,9 +1569,11 @@ async function handleHttpRequest(req, res) {
       });
     }
 
-    const isConnected = isHeartbeatFresh();
-    const authMode = getAuthoritativeOperatingMode();
+    const cmdHealth = evaluateBridgeHealth(Date.now());
+    const isConnected = cmdHealth.mt5Connected;
+    const authMode = cmdHealth.operatingMode;
     bridgeState.operatingMode = authMode;
+    bridgeState.mt5Connected = isConnected;
     if (bridgeState.account) bridgeState.account.operatingMode = authMode;
 
     if (command === 'PING') {
@@ -1377,9 +1586,14 @@ async function handleHttpRequest(req, res) {
           status: 'PONG',
           transport: 'HTTP / WEBREQUEST',
           localBridge: 'ONLINE',
+          bridgeReachable: true,
+          terminalConnected: cmdHealth.terminalConnected,
+          eaHeartbeatFresh: cmdHealth.eaHeartbeatFresh,
+          liveQuotesAvailable: cmdHealth.liveQuotesAvailable,
+          diagnosticReason: cmdHealth.diagnosticReason,
           mt5Connected: isConnected,
           operatingMode: authMode,
-          heartbeatAgeMs: bridgeState.lastHeartbeat ? Date.now() - bridgeState.lastHeartbeat : null,
+          heartbeatAgeMs: cmdHealth.heartbeatAgeMs,
           terminalBuild: bridgeState.terminal.build,
           serverTime: new Date().toISOString(),
           magicNumber: bridgeState.terminal.magic,
@@ -1395,8 +1609,12 @@ async function handleHttpRequest(req, res) {
         success: true,
         state: isConnected ? (authMode === 'DEMO_EXECUTION' ? 'CONNECTED_DEMO_EXECUTION' : 'CONNECTED_READ_ONLY') : 'MT5_OFFLINE',
         data: {
-          terminalConnected: bridgeState.terminal.terminalConnected,
-          brokerConnected: isConnected && bridgeState.terminal.terminalConnected,
+          bridgeReachable: true,
+          terminalConnected: cmdHealth.terminalConnected,
+          brokerConnected: isConnected,
+          eaHeartbeatFresh: cmdHealth.eaHeartbeatFresh,
+          liveQuotesAvailable: cmdHealth.liveQuotesAvailable,
+          diagnosticReason: cmdHealth.diagnosticReason,
           brokerName: bridgeState.terminal.broker,
           brokerServer: bridgeState.terminal.server,
           terminalBuild: bridgeState.terminal.build,
@@ -1406,7 +1624,7 @@ async function handleHttpRequest(req, res) {
           bridgeVersion: '1.2.0-HTTP',
           transport: 'HTTP / WEBREQUEST',
           operatingMode: authMode,
-          heartbeatAgeMs: bridgeState.lastHeartbeat ? Date.now() - bridgeState.lastHeartbeat : null,
+          heartbeatAgeMs: cmdHealth.heartbeatAgeMs,
           lastHeartbeat: bridgeState.lastHeartbeat ? new Date(bridgeState.lastHeartbeat).toISOString() : null,
         },
         timestamp: Date.now(),
@@ -1583,12 +1801,16 @@ async function handleHttpRequest(req, res) {
   });
 }
 
-// Create HTTP Server
+// Create HTTP Server with persistent loopback keep-alive tuning
 const server = http.createServer(handleHttpRequest);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+server.requestTimeout = 15000;
 
 // Start Server strictly binding to 127.0.0.1
 if (require.main === module) {
   server.listen(PORT, HOST, () => {
+    logBridgeEvent('BRIDGE_START', { host: HOST, port: PORT, mode: CANONICAL_EXECUTION_MODE, authEnabled: Boolean(VALID_TOKEN) });
     console.log('====================================================');
     console.log('FEF MT5 HTTP BRIDGE ONLINE');
     console.log(`Listening on ${HOST}:${PORT}`);
@@ -1600,8 +1822,10 @@ if (require.main === module) {
 
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
+      logBridgeEvent('BRIDGE_DUPLICATE_PORT', { host: HOST, port: PORT, code: err.code });
       console.error(`✕ ERROR: Port ${PORT} is already in use on ${HOST}!`);
     } else {
+      logBridgeEvent('BRIDGE_SERVER_ERROR', { code: err.code || 'UNKNOWN', message: err.message });
       console.error('✕ HTTP Bridge Server Error:', err);
     }
     process.exit(1);
@@ -1626,7 +1850,11 @@ module.exports = {
   HEARTBEAT_TIMEOUT_MS,
   maskAccount,
   isAuthorized,
+  timingSafeEqualStr,
+  getCorsHeaders,
+  ALLOWED_CORS_ORIGINS,
   isHeartbeatFresh,
+  evaluateBridgeHealth,
   executedRequestIds,
   pendingOrdersQueue,
   orderWaiters,

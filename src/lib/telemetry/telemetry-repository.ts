@@ -78,20 +78,39 @@ export class TelemetryRepository {
   }
 
   /**
-   * Execute raw Upstash Redis command via REST API.
-   * If Upstash is unavailable, rate-limited, or quota-exceeded (HTTP 503/429),
-   * seamlessly falls back to the in-memory store so telemetry flow never fails.
+   * Volatile RAM fallback is strictly restricted to local dev / isolated tests.
+   * On production / Vercel serverless runtimes, unconfigured or failing cloud KV
+   * MUST fail closed so replay protection and telemetry truth are never silently broken.
+   */
+  public isMemoryFallbackAllowed(): boolean {
+    if (process.env.FEF_ALLOW_MEMORY_TELEMETRY_FOR_TEST === 'true') return true;
+    const isProdOrServerless = process.env.VERCEL === '1' || process.env.NODE_ENV === 'production';
+    return !isProdOrServerless;
+  }
+
+  private getRequestTimeoutMs(): number {
+    const raw = Number(process.env.FEF_TELEMETRY_KV_TIMEOUT_MS || 3000);
+    return Number.isFinite(raw) && raw >= 250 && raw <= 15000 ? Math.floor(raw) : 3000;
+  }
+
+  /**
+   * Execute raw Upstash Redis command via REST API with bounded timeout.
+   * Fails closed in production/serverless when cloud KV is unconfigured or unavailable.
    */
   private async execRedisCommand(command: string[]): Promise<any> {
     if (!this.isCloudStoreConfigured()) {
+      if (!this.isMemoryFallbackAllowed()) {
+        throw new Error('TELEMETRY_STORE_NOT_CONFIGURED');
+      }
       return this.execMemoryCommand(command);
     }
 
     const kvUrl = this.getKvUrl();
     const kvToken = this.getKvToken();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.getRequestTimeoutMs());
 
     try {
-      // 1. Primary: Use /pipeline endpoint with 2D array format
       const res = await fetch(`${kvUrl}/pipeline`, {
         method: 'POST',
         headers: {
@@ -99,43 +118,60 @@ export class TelemetryRepository {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify([command]),
+        signal: controller.signal,
       });
 
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) {
           if (data[0].error) {
-            console.warn(`[TelemetryRepository] Upstash Redis item error: ${data[0].error}, falling back to memoryStore`);
+            if (!this.isMemoryFallbackAllowed()) {
+              throw new Error('TELEMETRY_STORE_UNAVAILABLE');
+            }
+            console.warn('[TelemetryRepository] Upstash Redis item error, falling back to local memoryStore');
             return this.execMemoryCommand(command);
           }
-          // Mirror in memory store
           this.execMemoryCommand(command);
           return data[0].result;
         }
-      } else {
-        console.warn(`[TelemetryRepository] Upstash status ${res.status}, falling back to memoryStore`);
-        return this.execMemoryCommand(command);
       }
-    } catch (err: any) {
-      console.warn(`[TelemetryRepository] Upstash exception: ${err?.message}, falling back to memoryStore`);
-      return this.execMemoryCommand(command);
-    }
 
-    return this.execMemoryCommand(command);
+      if (!this.isMemoryFallbackAllowed()) {
+        throw new Error('TELEMETRY_STORE_UNAVAILABLE');
+      }
+      console.warn(`[TelemetryRepository] Upstash status ${res.status}, falling back to local memoryStore`);
+      return this.execMemoryCommand(command);
+    } catch (err: any) {
+      if (!this.isMemoryFallbackAllowed()) {
+        throw new Error('TELEMETRY_STORE_UNAVAILABLE');
+      }
+      if (err?.message === 'TELEMETRY_STORE_UNAVAILABLE' || err?.message === 'TELEMETRY_STORE_NOT_CONFIGURED') {
+        throw err;
+      }
+      console.warn('[TelemetryRepository] Upstash request failed, falling back to local memoryStore');
+      return this.execMemoryCommand(command);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
    * Execute multiple commands in a single atomic HTTP roundtrip via /pipeline.
-   * Seamlessly falls back to in-memory store on failure.
+   * Fails closed in production/serverless when cloud KV is unconfigured or unavailable.
    */
   public async execRedisPipeline(commands: string[][]): Promise<any[]> {
     if (!this.isCloudStoreConfigured()) {
+      if (!this.isMemoryFallbackAllowed()) {
+        throw new Error('TELEMETRY_STORE_NOT_CONFIGURED');
+      }
       return commands.map((cmd) => this.execMemoryCommand(cmd));
     }
     if (commands.length === 0) return [];
 
     const kvUrl = this.getKvUrl();
     const kvToken = this.getKvToken();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.getRequestTimeoutMs());
 
     try {
       const res = await fetch(`${kvUrl}/pipeline`, {
@@ -145,20 +181,41 @@ export class TelemetryRepository {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(commands),
+        signal: controller.signal,
       });
 
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
           commands.forEach((cmd) => this.execMemoryCommand(cmd));
-          return data.map((item, idx) => (item.error ? this.execMemoryCommand(commands[idx]) : item.result));
+          return data.map((item, idx) => {
+            if (item.error) {
+              if (!this.isMemoryFallbackAllowed()) {
+                throw new Error('TELEMETRY_STORE_UNAVAILABLE');
+              }
+              return this.execMemoryCommand(commands[idx]);
+            }
+            return item.result;
+          });
         }
       }
-      console.warn(`[TelemetryRepository] Upstash pipeline status ${res.status}, falling back to memoryStore`);
+
+      if (!this.isMemoryFallbackAllowed()) {
+        throw new Error('TELEMETRY_STORE_UNAVAILABLE');
+      }
+      console.warn(`[TelemetryRepository] Upstash pipeline status ${res.status}, falling back to local memoryStore`);
       return commands.map((cmd) => this.execMemoryCommand(cmd));
     } catch (err: any) {
-      console.warn(`[TelemetryRepository] Upstash pipeline exception: ${err?.message}, falling back to memoryStore`);
+      if (!this.isMemoryFallbackAllowed()) {
+        throw new Error('TELEMETRY_STORE_UNAVAILABLE');
+      }
+      if (err?.message === 'TELEMETRY_STORE_UNAVAILABLE' || err?.message === 'TELEMETRY_STORE_NOT_CONFIGURED') {
+        throw err;
+      }
+      console.warn('[TelemetryRepository] Upstash pipeline request failed, falling back to local memoryStore');
       return commands.map((cmd) => this.execMemoryCommand(cmd));
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -225,17 +282,50 @@ export class TelemetryRepository {
     }
   }
 
+  private static readonly SAFE_DEVICE_ID_REGEX = /^[a-zA-Z0-9._:\-]{1,64}$/;
+
+  public normalizeDeviceId(deviceId: string): string {
+    const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!TelemetryRepository.SAFE_DEVICE_ID_REGEX.test(clean)) {
+      throw new Error('INVALID_DEVICE_ID');
+    }
+    return clean;
+  }
+
+  /**
+   * Controls whether a device may publish to the shared public `:latest` aggregate keys.
+   * When FEF_TELEMETRY_PRIMARY_DEVICE_ID (or single device env) is configured, ONLY that
+   * authorized primary device may update shared public telemetry keys — secondary devices
+   * stay strictly isolated under their own deviceId namespaces and cannot overwrite public state.
+   */
+  public shouldPublishToPublicLatest(deviceId: string): boolean {
+    const safeId = this.normalizeDeviceId(deviceId);
+    const primary = (
+      process.env.FEF_TELEMETRY_PRIMARY_DEVICE_ID ||
+      process.env.FEF_TELEMETRY_DEVICE_ID ||
+      process.env.FEF_REMOTE_DEVICE_ID ||
+      ''
+    ).trim();
+    if (!primary) return true;
+    return safeId === primary;
+  }
+
   // =========================================================================
   // REPLAY PROTECTION (ATOMIC NONCE CONSUMPTION)
   // =========================================================================
 
   /**
-   * Consume a nonce atomically.
+   * Consume a nonce atomically scoped strictly to deviceId.
    * Returns true if the nonce is fresh and recorded successfully.
    * Returns false if the nonce was already consumed (replay detected).
    */
   public async consumeNonce(deviceId: string, nonce: string): Promise<boolean> {
-    const key = `cortex:telemetry:v1:nonce:${deviceId}:${nonce}`;
+    const safeDev = this.normalizeDeviceId(deviceId);
+    const safeNonce = typeof nonce === 'string' ? nonce.trim() : '';
+    if (!TelemetryRepository.SAFE_DEVICE_ID_REGEX.test(safeNonce)) {
+      throw new Error('INVALID_NONCE');
+    }
+    const key = `cortex:telemetry:v1:nonce:${safeDev}:${safeNonce}`;
     // SET key 1 EX ttl NX (Set if Not eXists with EXpiry)
     const result = await this.execRedisCommand([
       'SET',
@@ -249,33 +339,52 @@ export class TelemetryRepository {
   }
 
   // =========================================================================
-  // HEARTBEAT
+  // HEARTBEAT (DEVICE-SCOPED + POLICY-GATED PUBLIC LATEST)
   // =========================================================================
 
   public async saveHeartbeat(
     deviceId: string,
     capturedAt: string,
     sequence: number,
-    payload: HeartbeatPayload
+    payload: HeartbeatPayload,
+    publishToPublicLatest?: boolean
   ): Promise<void> {
-    const key = `cortex:telemetry:v1:heartbeat:${deviceId}`;
-    const latestKey = `cortex:telemetry:v1:heartbeat:latest`;
+    const safeDev = this.normalizeDeviceId(deviceId);
+    const key = `cortex:telemetry:v1:heartbeat:${safeDev}`;
     const record: StoredRecord<HeartbeatPayload> = {
       data: payload,
-      deviceId,
+      deviceId: safeDev,
       capturedAt,
       receivedAt: new Date().toISOString(),
       sequence,
     };
     const jsonStr = JSON.stringify(record);
+    const cmds: string[][] = [['SET', key, jsonStr, 'EX', String(this.config.heartbeatTtlSec)]];
 
-    await this.execRedisCommand(['SET', key, jsonStr, 'EX', String(this.config.heartbeatTtlSec)]);
-    await this.execRedisCommand(['SET', latestKey, jsonStr, 'EX', String(this.config.heartbeatTtlSec)]);
+    const allowPublic = typeof publishToPublicLatest === 'boolean'
+      ? publishToPublicLatest
+      : this.shouldPublishToPublicLatest(safeDev);
+    if (allowPublic) {
+      cmds.push(['SET', 'cortex:telemetry:v1:heartbeat:latest', jsonStr, 'EX', String(this.config.heartbeatTtlSec)]);
+    }
+    await this.execRedisPipeline(cmds);
   }
 
-  public async getLatestHeartbeat(): Promise<StoredRecord<HeartbeatPayload> | null> {
-    const key = `cortex:telemetry:v1:heartbeat:latest`;
-    const result = await this.execRedisCommand(['GET', key]);
+  public async getHeartbeatForDevice(deviceId: string): Promise<StoredRecord<HeartbeatPayload> | null> {
+    const safeDev = this.normalizeDeviceId(deviceId);
+    const result = await this.execRedisCommand(['GET', `cortex:telemetry:v1:heartbeat:${safeDev}`]);
+    if (!result) return null;
+    try {
+      const parsed = JSON.parse(result) as StoredRecord<HeartbeatPayload>;
+      return parsed && parsed.deviceId === safeDev ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  public async getLatestHeartbeat(deviceId?: string): Promise<StoredRecord<HeartbeatPayload> | null> {
+    if (deviceId) return this.getHeartbeatForDevice(deviceId);
+    const result = await this.execRedisCommand(['GET', 'cortex:telemetry:v1:heartbeat:latest']);
     if (!result) return null;
     try {
       return JSON.parse(result);
@@ -285,30 +394,50 @@ export class TelemetryRepository {
   }
 
   // =========================================================================
-  // ACCOUNT STATUS
+  // ACCOUNT STATUS (DEVICE-SCOPED + POLICY-GATED PUBLIC LATEST)
   // =========================================================================
 
   public async saveAccountStatus(
     deviceId: string,
     capturedAt: string,
     sequence: number,
-    payload: AccountStatusPayload
+    payload: AccountStatusPayload,
+    publishToPublicLatest?: boolean
   ): Promise<void> {
-    const key = `cortex:telemetry:v1:account:latest`;
+    const safeDev = this.normalizeDeviceId(deviceId);
     const record: StoredRecord<AccountStatusPayload> = {
       data: payload,
-      deviceId,
+      deviceId: safeDev,
       capturedAt,
       receivedAt: new Date().toISOString(),
       sequence,
     };
-    // Account info kept for up to 60s
-    await this.execRedisCommand(['SET', key, JSON.stringify(record), 'EX', '60']);
+    const jsonStr = JSON.stringify(record);
+    const cmds: string[][] = [['SET', `cortex:telemetry:v1:account:${safeDev}`, jsonStr, 'EX', '60']];
+    const allowPublic = typeof publishToPublicLatest === 'boolean'
+      ? publishToPublicLatest
+      : this.shouldPublishToPublicLatest(safeDev);
+    if (allowPublic) {
+      cmds.push(['SET', 'cortex:telemetry:v1:account:latest', jsonStr, 'EX', '60']);
+    }
+    await this.execRedisPipeline(cmds);
   }
 
-  public async getLatestAccountStatus(): Promise<StoredRecord<AccountStatusPayload> | null> {
-    const key = `cortex:telemetry:v1:account:latest`;
-    const result = await this.execRedisCommand(['GET', key]);
+  public async getAccountStatusForDevice(deviceId: string): Promise<StoredRecord<AccountStatusPayload> | null> {
+    const safeDev = this.normalizeDeviceId(deviceId);
+    const result = await this.execRedisCommand(['GET', `cortex:telemetry:v1:account:${safeDev}`]);
+    if (!result) return null;
+    try {
+      const parsed = JSON.parse(result) as StoredRecord<AccountStatusPayload>;
+      return parsed && parsed.deviceId === safeDev ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  public async getLatestAccountStatus(deviceId?: string): Promise<StoredRecord<AccountStatusPayload> | null> {
+    if (deviceId) return this.getAccountStatusForDevice(deviceId);
+    const result = await this.execRedisCommand(['GET', 'cortex:telemetry:v1:account:latest']);
     if (!result) return null;
     try {
       return JSON.parse(result);
@@ -318,88 +447,119 @@ export class TelemetryRepository {
   }
 
   // =========================================================================
-  // QUOTE SNAPSHOTS
+  // QUOTE SNAPSHOTS (DEVICE-SCOPED + POLICY-GATED PUBLIC LATEST)
   // =========================================================================
 
-  /**
-   * Canonical versioned key for the quote symbol index.
-   * Stores a JSON array of symbol strings from the most recent QUOTE_SNAPSHOT.
-   * TTL is aligned with quoteTtlSec so the index cannot outlive the quote data.
-   */
   private static readonly QUOTE_INDEX_KEY = 'cortex:telemetry:v1:quote:index';
 
   public async saveQuoteSnapshot(
     deviceId: string,
     capturedAt: string,
     sequence: number,
-    quotes: QuoteItem[]
+    quotes: QuoteItem[],
+    publishToPublicLatest?: boolean
   ): Promise<void> {
+    const safeDev = this.normalizeDeviceId(deviceId);
     const receivedAt = new Date().toISOString();
+    const publishPublic = typeof publishToPublicLatest === 'boolean'
+      ? publishToPublicLatest
+      : this.shouldPublishToPublicLatest(safeDev);
     const commands: string[][] = [];
 
-    // Build quote record commands
     for (const q of quotes) {
-      const key = `cortex:telemetry:v1:quote:${q.symbol}`;
       const record: StoredRecord<QuoteItem> = {
         data: q,
-        deviceId,
+        deviceId: safeDev,
         capturedAt,
         receivedAt,
         sequence,
       };
-      commands.push(['SET', key, JSON.stringify(record), 'EX', String(this.config.quoteTtlSec)]);
+      const serialized = JSON.stringify(record);
+      commands.push(['SET', `cortex:telemetry:v1:quote:${safeDev}:${q.symbol}`, serialized, 'EX', String(this.config.quoteTtlSec)]);
+      if (publishPublic) {
+        commands.push(['SET', `cortex:telemetry:v1:quote:${q.symbol}`, serialized, 'EX', String(this.config.quoteTtlSec)]);
+      }
     }
 
-    // Persist a quote-symbol index so getLatestQuotes() can enumerate without KEYS/SCAN.
-    // TTL matches quoteTtlSec — the index is invalidated at the same time as quote data.
     if (quotes.length > 0) {
-      const symbols = quotes.map((q) => q.symbol);
+      const symbolsJson = JSON.stringify(quotes.map((q) => q.symbol));
       commands.push([
         'SET',
-        TelemetryRepository.QUOTE_INDEX_KEY,
-        JSON.stringify(symbols),
+        `cortex:telemetry:v1:quote-index:${safeDev}`,
+        symbolsJson,
         'EX',
         String(this.config.quoteTtlSec),
       ]);
+      if (publishPublic) {
+        commands.push([
+          'SET',
+          TelemetryRepository.QUOTE_INDEX_KEY,
+          symbolsJson,
+          'EX',
+          String(this.config.quoteTtlSec),
+        ]);
+      }
     }
 
     if (commands.length > 0) {
-      if (this.isCloudStoreConfigured()) {
-        await this.execRedisPipeline(commands);
-      } else {
-        for (const cmd of commands) {
-          this.execMemoryCommand(cmd);
-        }
-      }
+      await this.execRedisPipeline(commands);
     }
   }
 
-  public async getLatestQuote(symbol: string): Promise<StoredRecord<QuoteItem> | null> {
-    const key = `cortex:telemetry:v1:quote:${symbol}`;
+  public async getLatestQuote(symbol: string, deviceId?: string): Promise<StoredRecord<QuoteItem> | null> {
+    const key = deviceId
+      ? `cortex:telemetry:v1:quote:${this.normalizeDeviceId(deviceId)}:${symbol}`
+      : `cortex:telemetry:v1:quote:${symbol}`;
     const result = await this.execRedisCommand(['GET', key]);
     if (!result) return null;
     try {
-      return JSON.parse(result);
+      const parsed = JSON.parse(result) as StoredRecord<QuoteItem>;
+      if (deviceId && parsed?.deviceId !== this.normalizeDeviceId(deviceId)) return null;
+      return parsed;
     } catch {
       return null;
     }
   }
 
-  /**
-   * Retrieve all currently persisted quote records using the persistent quote-symbol index.
-   *
-   * Algorithm (no Redis KEYS/SCAN):
-   *  1. Read the index key to obtain the list of canonical symbols.
-   *  2. Bulk-fetch all per-symbol quote keys with a single MGET command.
-   *  3. Deserialize, discard missing/expired/malformed entries.
-   *  4. Return a map of { symbol → StoredRecord<QuoteItem> }.
-   *
-   * Returns {} when the index is absent, empty, or all quotes have expired.
-   * Never synthesizes a quote, never reuses expired data, fails closed on errors.
-   */
-  public async getLatestQuotes(): Promise<Record<string, StoredRecord<QuoteItem>>> {
+  public async getQuotesForDevice(deviceId: string): Promise<Record<string, StoredRecord<QuoteItem>>> {
+    const safeDev = this.normalizeDeviceId(deviceId);
     try {
-      // Step 1: read symbol index
+      const indexRaw = await this.execRedisCommand(['GET', `cortex:telemetry:v1:quote-index:${safeDev}`]);
+      if (!indexRaw) return {};
+      const symbols = JSON.parse(indexRaw);
+      if (!Array.isArray(symbols) || symbols.length === 0) return {};
+      const bounded = symbols.slice(0, 50);
+      const quoteKeys = bounded.map((sym) => `cortex:telemetry:v1:quote:${safeDev}:${sym}`);
+      const results: (string | null)[] = await this.execRedisCommand(['MGET', ...quoteKeys]);
+      const output: Record<string, StoredRecord<QuoteItem>> = {};
+      for (let i = 0; i < bounded.length; i++) {
+        const raw = results[i];
+        if (!raw) continue;
+        try {
+          const record: StoredRecord<QuoteItem> = JSON.parse(raw);
+          if (
+            record &&
+            record.deviceId === safeDev &&
+            record.data &&
+            typeof record.data.symbol === 'string' &&
+            typeof record.data.bid === 'number' &&
+            typeof record.data.ask === 'number' &&
+            isFinite(record.data.bid) &&
+            isFinite(record.data.ask)
+          ) {
+            output[record.data.symbol] = record;
+          }
+        } catch {}
+      }
+      return output;
+    } catch {
+      return {};
+    }
+  }
+
+  public async getLatestQuotes(deviceId?: string): Promise<Record<string, StoredRecord<QuoteItem>>> {
+    if (deviceId) return this.getQuotesForDevice(deviceId);
+    try {
       const indexRaw = await this.execRedisCommand(['GET', TelemetryRepository.QUOTE_INDEX_KEY]);
       if (!indexRaw) return {};
 
@@ -407,26 +567,20 @@ export class TelemetryRepository {
       try {
         symbols = JSON.parse(indexRaw);
       } catch {
-        return {}; // malformed index — fail closed
+        return {};
       }
 
       if (!Array.isArray(symbols) || symbols.length === 0) return {};
-
-      // Defensive: limit to a sane bound to guard against oversized index
       const bounded = symbols.slice(0, 50);
-
-      // Step 2: bulk-fetch all per-symbol keys with MGET (single round trip)
       const quoteKeys = bounded.map((sym) => `cortex:telemetry:v1:quote:${sym}`);
       const results: (string | null)[] = await this.execRedisCommand(['MGET', ...quoteKeys]);
 
-      // Step 3: deserialize; skip missing/expired/malformed entries
       const output: Record<string, StoredRecord<QuoteItem>> = {};
       for (let i = 0; i < bounded.length; i++) {
         const raw = results[i];
-        if (!raw) continue; // key expired or absent
+        if (!raw) continue;
         try {
           const record: StoredRecord<QuoteItem> = JSON.parse(raw);
-          // Basic structural integrity check — must have non-null data with numeric bid/ask
           if (
             record &&
             record.data &&
@@ -438,87 +592,110 @@ export class TelemetryRepository {
           ) {
             output[record.data.symbol] = record;
           }
-        } catch {
-          // malformed JSON — discard silently (fail closed)
-        }
+        } catch {}
       }
 
       return output;
     } catch {
-      // Storage/network error — fail closed, return empty map
       return {};
     }
   }
 
   // =========================================================================
-  // CANDLE SNAPSHOTS
+  // CANDLE SNAPSHOTS (DEVICE-SCOPED + POLICY-GATED PUBLIC LATEST)
   // =========================================================================
 
   public async saveCandleSnapshot(
     deviceId: string,
     capturedAt: string,
     sequence: number,
-    payload: CandleSnapshotPayload
+    payload: CandleSnapshotPayload,
+    publishToPublicLatest?: boolean
   ): Promise<void> {
-    const key = `cortex:telemetry:v1:candles:${payload.canonicalSymbol}:${payload.timeframe}`;
+    const safeDev = this.normalizeDeviceId(deviceId);
     const record: StoredRecord<CandleSnapshotPayload> = {
       data: payload,
-      deviceId,
+      deviceId: safeDev,
       capturedAt,
       receivedAt: new Date().toISOString(),
       sequence,
     };
-    // Timeframe-aware TTL (closed historical candles remain valid longer)
-    // M1/M5: 2 hours, M15/M30: 6 hours, H1/H4: 24 hours, D1: 7 days
-    let ttlSec = 86400; // default 24h
+    let ttlSec = 86400;
     if (payload.timeframe === 'M1' || payload.timeframe === 'M5') ttlSec = 7200;
     else if (payload.timeframe === 'M15' || payload.timeframe === 'M30') ttlSec = 21600;
     else if (payload.timeframe === 'D1') ttlSec = 604800;
 
-    await this.execRedisCommand(['SET', key, JSON.stringify(record), 'EX', String(ttlSec)]);
+    const jsonStr = JSON.stringify(record);
+    const cmds: string[][] = [
+      ['SET', `cortex:telemetry:v1:candles:${safeDev}:${payload.canonicalSymbol}:${payload.timeframe}`, jsonStr, 'EX', String(ttlSec)],
+    ];
+    const allowPublic = typeof publishToPublicLatest === 'boolean'
+      ? publishToPublicLatest
+      : this.shouldPublishToPublicLatest(safeDev);
+    if (allowPublic) {
+      cmds.push(['SET', `cortex:telemetry:v1:candles:${payload.canonicalSymbol}:${payload.timeframe}`, jsonStr, 'EX', String(ttlSec)]);
+    }
+    await this.execRedisPipeline(cmds);
   }
 
   public async getLatestCandles(
     symbol: string,
-    timeframe: string
+    timeframe: string,
+    deviceId?: string
   ): Promise<StoredRecord<CandleSnapshotPayload> | null> {
-    const key = `cortex:telemetry:v1:candles:${symbol}:${timeframe}`;
+    const key = deviceId
+      ? `cortex:telemetry:v1:candles:${this.normalizeDeviceId(deviceId)}:${symbol}:${timeframe}`
+      : `cortex:telemetry:v1:candles:${symbol}:${timeframe}`;
     const result = await this.execRedisCommand(['GET', key]);
     if (!result) return null;
     try {
-      return JSON.parse(result);
+      const parsed = JSON.parse(result) as StoredRecord<CandleSnapshotPayload>;
+      if (deviceId && parsed?.deviceId !== this.normalizeDeviceId(deviceId)) return null;
+      return parsed;
     } catch {
       return null;
     }
   }
 
   // =========================================================================
-  // INTELLIGENCE SNAPSHOT (32-agent architecture & Decision Engine V2)
+  // INTELLIGENCE SNAPSHOT (DEVICE-SCOPED + POLICY-GATED PUBLIC LATEST)
   // =========================================================================
 
   public async saveIntelligenceSnapshot(
     deviceId: string,
     capturedAt: string,
     sequence: number,
-    payload: any
+    payload: any,
+    publishToPublicLatest?: boolean
   ): Promise<void> {
-    const key = `cortex:telemetry:v1:intelligence:latest`;
+    const safeDev = this.normalizeDeviceId(deviceId);
     const record: StoredRecord<any> = {
       data: payload,
-      deviceId,
+      deviceId: safeDev,
       capturedAt,
       receivedAt: new Date().toISOString(),
       sequence,
     };
-    await this.execRedisCommand(['SET', key, JSON.stringify(record), 'EX', '120']);
+    const jsonStr = JSON.stringify(record);
+    const cmds: string[][] = [['SET', `cortex:telemetry:v1:intelligence:${safeDev}`, jsonStr, 'EX', '120']];
+    const allowPublic = typeof publishToPublicLatest === 'boolean'
+      ? publishToPublicLatest
+      : this.shouldPublishToPublicLatest(safeDev);
+    if (allowPublic) {
+      cmds.push(['SET', 'cortex:telemetry:v1:intelligence:latest', jsonStr, 'EX', '120']);
+    }
+    await this.execRedisPipeline(cmds);
   }
 
-  public async getLatestIntelligenceSnapshot(): Promise<StoredRecord<any> | null> {
-    const key = `cortex:telemetry:v1:intelligence:latest`;
+  public async getLatestIntelligenceSnapshot(deviceId?: string): Promise<StoredRecord<any> | null> {
+    const safeDev = deviceId ? this.normalizeDeviceId(deviceId) : null;
+    const key = safeDev ? `cortex:telemetry:v1:intelligence:${safeDev}` : 'cortex:telemetry:v1:intelligence:latest';
     const result = await this.execRedisCommand(['GET', key]);
     if (!result) return null;
     try {
-      return JSON.parse(result);
+      const parsed = JSON.parse(result) as StoredRecord<any>;
+      if (safeDev && parsed?.deviceId !== safeDev) return null;
+      return parsed;
     } catch {
       return null;
     }

@@ -20,38 +20,67 @@ import {
 } from '@/lib/telemetry/telemetry-contract';
 import { validateTelemetryEnvelope } from '@/lib/telemetry/telemetry-validator';
 import { telemetryRepository } from '@/lib/telemetry/telemetry-repository';
+import {
+  isRegistryMasterKeyConfigured,
+  telemetryDeviceRegistry,
+} from '@/lib/telemetry/telemetry-device-registry';
+import { resolveStrongSecret } from '@/lib/security/env-secrets';
+import { checkApiRateLimit } from '@/lib/security/rate-limiter';
+import { CANONICAL_EXECUTION_MODE } from '@/lib/execution/execution-policy';
 
 export const dynamic = 'force-dynamic';
 
-// Simple sliding-window rate limiter per deviceId
-const rateLimitMap = new Map<string, number[]>();
-const RATE_LIMIT_MAX_PER_MINUTE = 60;
+const RATE_LIMIT_MAX_PER_MINUTE = 180;
 
-function checkRateLimit(deviceId: string, now: number = Date.now()): boolean {
-  let timestamps = rateLimitMap.get(deviceId);
-  if (!timestamps) {
-    timestamps = [];
-    rateLimitMap.set(deviceId, timestamps);
+function parseDeviceIdSet(raw: string | undefined): Set<string> | null {
+  const clean = (raw || '').trim();
+  if (!clean) return null;
+  const ids = clean.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return ids.length > 0 ? new Set(ids) : null;
+}
+
+function getRevokedDeviceIds(): Set<string> {
+  return parseDeviceIdSet(process.env.FEF_TELEMETRY_REVOKED_DEVICE_IDS) || new Set<string>();
+}
+
+function getAllowedDeviceIds(): Set<string> | null {
+  const allowlist = parseDeviceIdSet(process.env.FEF_TELEMETRY_ALLOWED_DEVICE_IDS);
+  if (allowlist) return allowlist;
+  const single = (process.env.FEF_TELEMETRY_DEVICE_ID || process.env.FEF_REMOTE_DEVICE_ID || '').trim();
+  if (single) {
+    return new Set([single]);
   }
-  const windowStart = now - 60000;
-  while (timestamps.length > 0 && timestamps[0] < windowStart) {
-    timestamps.shift();
-  }
-  if (timestamps.length >= RATE_LIMIT_MAX_PER_MINUTE) {
-    return false; // Rate limit exceeded
-  }
-  timestamps.push(now);
-  return true;
+  return null;
+}
+
+function useDeviceRegistryMode(): boolean {
+  const explicit = (process.env.FEF_TELEMETRY_DEVICE_AUTH_MODE || '').trim().toLowerCase();
+  if (explicit === 'registry') return true;
+  if (explicit === 'legacy') return false;
+  return isRegistryMasterKeyConfigured();
 }
 
 export async function POST(req: NextRequest) {
-  // 1. Enforce secret presence (Fail closed if server environment is unconfigured)
-  const secret = (process.env.FEF_TELEMETRY_DEVICE_SECRET || '').trim();
-  if (!secret) {
-    return NextResponse.json(
-      { success: false, error: { code: 'SERVER_UNCONFIGURED', message: 'Telemetry device secret unconfigured' } },
-      { status: 503 }
-    );
+  const registryMode = useDeviceRegistryMode();
+  let legacySecret: string | null = null;
+
+  // 1. Enforce strong configuration upfront (Fail closed if missing, weak, or default)
+  if (registryMode) {
+    if (!isRegistryMasterKeyConfigured()) {
+      return NextResponse.json(
+        { success: false, error: { code: 'SERVER_UNCONFIGURED', message: 'Telemetry device registry master key is not configured.' } },
+        { status: 503 }
+      );
+    }
+  } else {
+    const secretRes = resolveStrongSecret('FEF_TELEMETRY_DEVICE_SECRET', { minLength: 32 });
+    if (!secretRes.ok || !secretRes.value) {
+      return NextResponse.json(
+        { success: false, error: { code: 'SERVER_UNCONFIGURED', message: 'Telemetry device secret is not securely configured.' } },
+        { status: 503 }
+      );
+    }
+    legacySecret = secretRes.value;
   }
 
   // 2. Validate Content-Length to prevent oversized payloads
@@ -90,21 +119,98 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // 4b. Enforce per-device rate limiting
-  if (!checkRateLimit(authHeaders.deviceId)) {
+  // 4b. Enforce explicit device revocation list before allowlist check (applies in BOTH modes)
+  if (getRevokedDeviceIds().has(authHeaders.deviceId.toLowerCase())) {
     return NextResponse.json(
-      { success: false, error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Too many telemetry requests. Limit: 60/min' } },
-      { status: 429 }
+      { success: false, error: { code: 'DEVICE_REVOKED', message: 'Device identity has been revoked.' } },
+      { status: 403 }
     );
   }
 
-  // 5. Verify HMAC signature & timestamp freshness
+  // 4c. Verify device authorization & HMAC signature BEFORE per-device rate limiting
+  // (prevents unauthenticated spoofing of x-fef-device-id to exhaust a real device's quota)
   const path = req.nextUrl.pathname;
-  const authResult = verifyTelemetrySignature(secret, authHeaders, 'POST', path, rawBody);
-  if (!authResult.valid) {
+  let verifiedDeviceRole: 'PRIMARY' | 'SECONDARY' | null = null;
+
+  if (registryMode) {
+    let resolution;
+    try {
+      resolution = await telemetryDeviceRegistry.resolveSigningSecretsForIngress(authHeaders.deviceId);
+    } catch {
+      return NextResponse.json(
+        { success: false, error: { code: 'REGISTRY_UNAVAILABLE', message: 'Device authorization registry unavailable.' } },
+        { status: 503 }
+      );
+    }
+    if (resolution.status === 'NOT_FOUND') {
+      return NextResponse.json(
+        { success: false, error: { code: 'UNKNOWN_DEVICE', message: 'Device identity is not enrolled.' } },
+        { status: 403 }
+      );
+    }
+    if (resolution.status === 'REVOKED') {
+      return NextResponse.json(
+        { success: false, error: { code: 'DEVICE_REVOKED', message: 'Device identity has been revoked.' } },
+        { status: 403 }
+      );
+    }
+    const candidateSecrets = resolution.secrets || [];
+    let matched = false;
+    let lastFail = { status: 401, error: 'Invalid HMAC signature' };
+    for (let i = 0; i < candidateSecrets.length; i++) {
+      const check = verifyTelemetrySignature(candidateSecrets[i], authHeaders, 'POST', path, rawBody);
+      if (check.valid) {
+        matched = true;
+        break;
+      }
+      lastFail = { status: check.status, error: check.error || 'Invalid HMAC signature' };
+    }
+    if (!matched) {
+      return NextResponse.json(
+        { success: false, error: { code: 'AUTH_FAILED', message: lastFail.error } },
+        { status: lastFail.status }
+      );
+    }
+    verifiedDeviceRole = resolution.deviceRole || 'SECONDARY';
+  } else {
+    // Legacy single-secret env allowlist mode (backward compatible)
+    const allowedDevices = getAllowedDeviceIds();
+    if (allowedDevices && !allowedDevices.has(authHeaders.deviceId)) {
+      return NextResponse.json(
+        { success: false, error: { code: 'UNAUTHORIZED_DEVICE', message: 'Device identity is not authorized for telemetry ingress.' } },
+        { status: 403 }
+      );
+    }
+    const authResult = verifyTelemetrySignature(legacySecret!, authHeaders, 'POST', path, rawBody);
+    if (!authResult.valid) {
+      return NextResponse.json(
+        { success: false, error: { code: 'AUTH_FAILED', message: authResult.error } },
+        { status: authResult.status }
+      );
+    }
+  }
+
+  // 5. Distributed per-device rate limiting (fail closed in production/serverless when KV unavailable)
+  const requireDistributed =
+    (process.env.VERCEL === '1' || process.env.NODE_ENV === 'production') &&
+    process.env.FEF_ALLOW_MEMORY_TELEMETRY_FOR_TEST !== 'true';
+  const rl = await checkApiRateLimit(
+    'telemetry-ingress',
+    authHeaders.deviceId,
+    RATE_LIMIT_MAX_PER_MINUTE,
+    60,
+    { requireDistributed, timeoutMs: 2000 }
+  );
+  if (rl.unavailable) {
     return NextResponse.json(
-      { success: false, error: { code: 'AUTH_FAILED', message: authResult.error } },
-      { status: authResult.status }
+      { success: false, error: { code: 'RATE_LIMITER_UNAVAILABLE', message: 'Distributed rate limiter unavailable.' } },
+      { status: 503, headers: { 'Retry-After': String(rl.retryAfterSec || 15) } }
+    );
+  }
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { success: false, error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Too many telemetry requests. Limit: 60/min' } },
+      { status: 429, headers: { 'Retry-After': String(rl.retryAfterSec || 60) } }
     );
   }
 
@@ -117,10 +223,10 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
-  } catch (err: any) {
-    console.error('[INGRESS] consumeNonce failed:', err?.message || err);
+  } catch {
+    console.error('[INGRESS] consumeNonce failed: STORAGE_UNAVAILABLE');
     return NextResponse.json(
-      { success: false, error: { code: 'STORAGE_UNAVAILABLE', message: `Persistent telemetry store unavailable: ${err?.message || err}` } },
+      { success: false, error: { code: 'STORAGE_UNAVAILABLE', message: 'Persistent telemetry store unavailable.' } },
       { status: 503 }
     );
   }
@@ -154,31 +260,77 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // 8b. Enforce canonical READ_ONLY operatingMode on telemetry payloads
+  if (
+    (env.type === 'HEARTBEAT' || env.type === 'ACCOUNT_STATUS') &&
+    env.payload.operatingMode &&
+    String(env.payload.operatingMode).trim().toUpperCase() !== CANONICAL_EXECUTION_MODE
+  ) {
+    return NextResponse.json(
+      { success: false, error: { code: 'INVALID_OPERATING_MODE', message: 'Only READ_ONLY telemetry is accepted.' } },
+      { status: 403 }
+    );
+  }
+
   // 9. Persist into canonical persistent store
+  // Phase 9A.15: Re-check authoritative device status & role immediately before writing
+  // so revocation or PRIMARY->SECONDARY demotion racing with an in-flight request
+  // cannot write telemetry or overwrite public `:latest`.
+  let publishToPublicLatest: boolean | undefined = undefined;
+  if (registryMode) {
+    let authState;
+    try {
+      authState = await telemetryDeviceRegistry.resolveAuthoritativeDeviceState(env.deviceId);
+    } catch {
+      return NextResponse.json(
+        { success: false, error: { code: 'REGISTRY_UNAVAILABLE', message: 'Device authorization registry unavailable.' } },
+        { status: 503 }
+      );
+    }
+    if (authState.status === 'NOT_FOUND') {
+      return NextResponse.json(
+        { success: false, error: { code: 'UNKNOWN_DEVICE', message: 'Device identity is not enrolled.' } },
+        { status: 403 }
+      );
+    }
+    if (authState.status === 'REVOKED') {
+      return NextResponse.json(
+        { success: false, error: { code: 'DEVICE_REVOKED', message: 'Device identity has been revoked.' } },
+        { status: 403 }
+      );
+    }
+    verifiedDeviceRole = authState.deviceRole || 'SECONDARY';
+    publishToPublicLatest = verifiedDeviceRole === 'PRIMARY';
+  }
+
   try {
     switch (env.type) {
       case 'HEARTBEAT':
-        await telemetryRepository.saveHeartbeat(env.deviceId, env.capturedAt, env.sequence, env.payload);
+        await telemetryRepository.saveHeartbeat(env.deviceId, env.capturedAt, env.sequence, env.payload, publishToPublicLatest);
         break;
       case 'ACCOUNT_STATUS':
-        await telemetryRepository.saveAccountStatus(env.deviceId, env.capturedAt, env.sequence, env.payload);
+        await telemetryRepository.saveAccountStatus(env.deviceId, env.capturedAt, env.sequence, env.payload, publishToPublicLatest);
         break;
       case 'QUOTE_SNAPSHOT':
-        await telemetryRepository.saveQuoteSnapshot(env.deviceId, env.capturedAt, env.sequence, env.payload.quotes);
+        await telemetryRepository.saveQuoteSnapshot(env.deviceId, env.capturedAt, env.sequence, env.payload.quotes, publishToPublicLatest);
         break;
       case 'CANDLE_SNAPSHOT':
-        await telemetryRepository.saveCandleSnapshot(env.deviceId, env.capturedAt, env.sequence, env.payload);
+        await telemetryRepository.saveCandleSnapshot(env.deviceId, env.capturedAt, env.sequence, env.payload, publishToPublicLatest);
         break;
       case 'INTELLIGENCE_SNAPSHOT':
-        await telemetryRepository.saveIntelligenceSnapshot(env.deviceId, env.capturedAt, env.sequence, env.payload);
+        await telemetryRepository.saveIntelligenceSnapshot(env.deviceId, env.capturedAt, env.sequence, env.payload, publishToPublicLatest);
         break;
     }
-  } catch (err: any) {
-    console.error('[INGRESS] save failed:', err?.message || err);
+  } catch {
+    console.error('[INGRESS] save failed: PERSISTENCE_FAILED');
     return NextResponse.json(
-      { success: false, error: { code: 'PERSISTENCE_FAILED', message: `Failed to write telemetry to storage: ${err?.message || err}` } },
+      { success: false, error: { code: 'PERSISTENCE_FAILED', message: 'Failed to write telemetry to storage.' } },
       { status: 503 }
     );
+  }
+
+  if (registryMode) {
+    await telemetryDeviceRegistry.touchLastSeen(env.deviceId);
   }
 
   return NextResponse.json({
@@ -186,5 +338,6 @@ export async function POST(req: NextRequest) {
     acceptedAt: new Date().toISOString(),
     type: env.type,
     sequence: env.sequence,
+    ...(verifiedDeviceRole ? { deviceRole: verifiedDeviceRole } : {}),
   });
 }

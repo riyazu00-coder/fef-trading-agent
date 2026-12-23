@@ -8,6 +8,7 @@ import { MarketCategoryFilterBar } from '@/components/cockpit/MarketCategoryFilt
 import { MasterFooter } from '@/components/cockpit/MasterFooter';
 import { MemberAccessGuard } from '@/components/common/MemberAccessGuard';
 import { ConnectorDownloadButton } from '@/components/member/ConnectorDownloadButton';
+import { CommunityMt5SetupAssistant } from '@/components/member/CommunityMt5SetupAssistant';
 import { useMT5Telemetry } from '@/context/MT5TelemetryContext';
 import { CONNECTOR_RELEASE_MANIFEST } from '@/lib/downloads/connector-manifest';
 import { SUPPORT_CONFIG, CORTEX_WHATSAPP_CONFIG } from '@/lib/config/support-config';
@@ -64,6 +65,9 @@ export default function MemberSetupPage() {
               <span className="text-cyan-300 font-bold">http://127.0.0.1:5556</span>
             </div>
           </div>
+
+          {/* Community MT5 Auto-Discovery & 10-Step Setup Assistant */}
+          <CommunityMt5SetupAssistant />
 
           {/* 5-Step Guide */}
           <div className="space-y-4 font-sans">

@@ -25,21 +25,32 @@ export const CurrentAiDecision: React.FC = () => {
   const isActionable = actionability === 'ACTIONABLE' && !isMarketClosed;
 
   const isIntelligenceReady = (assetProfile.confluence?.evidenceTrust ?? assetProfile.evidenceTrust ?? 0) >= 60;
-  const isExecutionReady = isMt5Connected && telemetry.operatingMode !== 'READ_ONLY';
-  const executionBadgeLabel = isMarketClosed
-    ? 'SESSION: LOCKED'
-    : isActionable
-    ? isExecutionReady
-      ? 'EXECUTION: DEMO ARMED'
-      : 'INTELLIGENCE READY (PAPER GATE)'
-    : `INTELLIGENCE: ${actionability || 'AWAITING SETUP'}`;
+  const isReadOnlyLocked = telemetry.operatingMode === 'READ_ONLY' || telemetry.readOnlyLockActive;
+  const isExecutionReady = !isReadOnlyLocked && isMt5Connected && telemetry.operatingMode !== 'READ_ONLY';
+  const executionBadgeLabel = isReadOnlyLocked
+    ? 'READ ONLY — ORDER EXECUTION BLOCKED'
+    : isMarketClosed
+      ? 'SESSION: LOCKED'
+      : isActionable
+        ? isExecutionReady
+          ? 'EXECUTION: AUTHORIZED'
+          : 'INTELLIGENCE READY (PAPER GATE)'
+        : `INTELLIGENCE: ${actionability || 'AWAITING SETUP'}`;
 
-  // Determine button presentation state based on canonical actionability (maintains SETUP REVIEWED (READ-ONLY) compatibility)
-  let buttonLabel = status === 'APPROVED' ? 'SETUP REVIEWED (ARMED DISPATCH)' : 'Review Trade Setup';
-  let buttonIcon = '✓';
-  let buttonStyle = 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.4)] cursor-pointer border-emerald-400/30';
-  let buttonTitle: string | undefined = 'Trade setup review: Armed with confirmation for direct MT5 execution.';
-  let supportingText: string | null = null;
+  // Determine button presentation state based on canonical READ_ONLY lock and actionability
+  let buttonLabel = isReadOnlyLocked
+    ? 'READ ONLY — ORDER EXECUTION BLOCKED'
+    : status === 'APPROVED'
+      ? 'SETUP REVIEWED (PLANNING ONLY)'
+      : 'Review Trade Setup';
+  let buttonIcon = isReadOnlyLocked ? '🔒' : '✓';
+  let buttonStyle = isReadOnlyLocked
+    ? 'bg-gray-900/80 text-amber-300 border-amber-500/30 cursor-not-allowed opacity-90'
+    : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.4)] cursor-pointer border-emerald-400/30';
+  let buttonTitle: string | undefined = isReadOnlyLocked
+    ? 'READ ONLY — ORDER EXECUTION BLOCKED. Planning only.'
+    : 'Trade setup review (planning only while execution transport is locked).';
+  let supportingText: string | null = isReadOnlyLocked ? 'READ ONLY — Planning only • Order execution disabled' : null;
 
   if (!isAuthenticated && !isMaster && isActionable) {
     buttonLabel = 'MEMBER ACCESS REQUIRED';
@@ -72,11 +83,11 @@ export const CurrentAiDecision: React.FC = () => {
     buttonTitle = 'Technical invalidation price breached';
     supportingText = 'Setup invalidated • Invalidation level reached';
   } else if (!isActionable) {
-    buttonLabel = 'ARMED • AWAITING SETUP';
-    buttonIcon = '⚡';
+    buttonLabel = isReadOnlyLocked ? 'READ ONLY — ORDER EXECUTION BLOCKED' : 'AWAITING VERIFIED SETUP';
+    buttonIcon = '🔒';
     buttonStyle = 'bg-amber-950/40 text-amber-300 border-amber-500/30 cursor-not-allowed opacity-90';
-    buttonTitle = 'Execution armed: awaiting actionable setup';
-    supportingText = 'Armed with confirmation • Awaiting verified setup';
+    buttonTitle = 'READ ONLY — ORDER EXECUTION BLOCKED';
+    supportingText = 'Planning only • Awaiting verified setup';
   }
 
   return (
@@ -271,7 +282,7 @@ export const CurrentAiDecision: React.FC = () => {
               ? 'bg-rose-950/60 text-rose-300 border border-rose-500/40'
               : 'bg-amber-950/60 text-amber-300 border border-amber-500/40'
           }`}>
-            STATE: {assetProfile.setupLifecycle?.state || (assetProfile.blueprint ? 'ARMED' : 'FORMING')}
+            SIGNAL: {assetProfile.setupLifecycle?.state || (assetProfile.blueprint ? 'ARMED' : 'FORMING')}
           </span>
         </div>
 

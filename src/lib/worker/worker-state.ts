@@ -50,12 +50,15 @@ export interface WorkerPersistenceState {
     timestamp: string;
     priority: string;
   }[];
+  processId?: number;
+  stateVersion?: number;
 }
 
 const PERSISTENCE_PATH = path.join(process.cwd(), '.system_generated', 'intelligence-snapshots.json');
 const MAX_HISTORY = 50;
 
 class WorkerStateManager {
+  private lastLoadedMtimeMs = 0;
   private state: WorkerPersistenceState = {
     lastCycle: 0,
     lastHeartbeat: new Date().toISOString(),
@@ -66,6 +69,7 @@ class WorkerStateManager {
     snapshots: {},
     transitions: [],
     recentAlerts: [],
+    stateVersion: 1,
   };
 
   constructor() {
@@ -73,6 +77,8 @@ class WorkerStateManager {
   }
 
   public getState(): WorkerPersistenceState {
+    // Re-read authoritative snapshot written by BackgroundAutonomousWorker if file updated on disk
+    this.loadFromDisk();
     return this.state;
   }
 
@@ -96,6 +102,8 @@ class WorkerStateManager {
     this.state.totalProvidersCount = totalProviders;
     this.state.monitoredAssetsCount = Object.keys(snapshots).length;
     this.state.snapshots = snapshots;
+    this.state.processId = process.pid;
+    this.state.stateVersion = 1;
 
     if (transitions.length > 0) {
       this.state.transitions = [...transitions, ...this.state.transitions].slice(0, MAX_HISTORY);
@@ -113,23 +121,32 @@ class WorkerStateManager {
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      fs.writeFileSync(PERSISTENCE_PATH, JSON.stringify(this.state, null, 2), 'utf-8');
-    } catch (err) {
+      const tmpPath = `${PERSISTENCE_PATH}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), 'utf-8');
+      fs.renameSync(tmpPath, PERSISTENCE_PATH);
+      try {
+        this.lastLoadedMtimeMs = fs.statSync(PERSISTENCE_PATH).mtimeMs;
+      } catch {}
+    } catch {
       // Non-fatal disk write warning
     }
   }
 
   private loadFromDisk(): void {
     try {
-      if (fs.existsSync(PERSISTENCE_PATH)) {
-        const raw = fs.readFileSync(PERSISTENCE_PATH, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.lastCycle === 'number') {
-          this.state = parsed;
-        }
+      if (!fs.existsSync(PERSISTENCE_PATH)) return;
+      const stat = fs.statSync(PERSISTENCE_PATH);
+      if (this.lastLoadedMtimeMs > 0 && stat.mtimeMs <= this.lastLoadedMtimeMs) {
+        return;
       }
-    } catch (err) {
-      // Clean fallback
+      const raw = fs.readFileSync(PERSISTENCE_PATH, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.lastCycle === 'number') {
+        this.state = parsed;
+        this.lastLoadedMtimeMs = stat.mtimeMs;
+      }
+    } catch {
+      // Clean fallback on transient read / parse error
     }
   }
 }

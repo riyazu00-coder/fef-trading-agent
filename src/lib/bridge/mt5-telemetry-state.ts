@@ -73,8 +73,21 @@ export interface MT5ActiveSymbolTelemetry {
   pendingOrders: MT5PendingOrderItem[];
 }
 
+export type MT5TelemetryStatus =
+  | 'LIVE'
+  | 'STALE'
+  | 'TERMINAL_DISCONNECTED'
+  | 'BRIDGE_ONLINE_NO_EA'
+  | 'OFFLINE';
+
 export interface MT5UnifiedTelemetry {
   localBridgeOnline: boolean;
+  bridgeReachable?: boolean;
+  terminalConnected?: boolean;
+  eaHeartbeatFresh?: boolean;
+  liveQuotesAvailable?: boolean;
+  diagnosticReason?: string;
+  telemetryStatus?: MT5TelemetryStatus;
   mt5Connected: boolean;
   isRemote?: boolean;
   state: BridgeConnectionState;

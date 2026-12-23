@@ -5,6 +5,7 @@ import { useActiveAsset } from './ActiveAssetContext';
 import {
   MT5UnifiedTelemetry,
   MT5ActiveSymbolTelemetry,
+  MT5TelemetryStatus,
   compareBrokerQuote,
   deriveAccountRiskContext,
   filterPositionsForSymbol,
@@ -13,12 +14,15 @@ import {
 import { symbolDirectory } from '@/lib/bridge/symbol-mapper';
 import {
   ConnectivityState,
+  HEARTBEAT_EXPIRED_THRESHOLD_MS,
   evaluateConnectivityStatus
 } from '@/lib/bridge/connectivity-policy';
+import { CANONICAL_EXECUTION_MODE } from '@/lib/execution/execution-policy';
 
 interface MT5TelemetryContextType {
   telemetry: MT5UnifiedTelemetry;
   activeTelemetry: MT5ActiveSymbolTelemetry | null;
+  telemetryStatus: MT5TelemetryStatus;
   isMt5Connected: boolean;
   isLocalBridgeOnline: boolean;
   refreshTelemetry: () => Promise<void>;
@@ -27,6 +31,12 @@ interface MT5TelemetryContextType {
 
 const INITIAL_TELEMETRY: MT5UnifiedTelemetry = {
   localBridgeOnline: false,
+  bridgeReachable: false,
+  terminalConnected: false,
+  eaHeartbeatFresh: false,
+  liveQuotesAvailable: false,
+  diagnosticReason: 'NOT_CONFIGURED',
+  telemetryStatus: 'OFFLINE',
   mt5Connected: false,
   state: 'NOT_CONFIGURED',
   transport: 'HTTP / WEBREQUEST',
@@ -76,8 +86,19 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
           const localData = await res.json();
           if (localData && typeof localData === 'object') {
             data = localData;
-            localOnline = localData.localBridge === 'ONLINE' || localData.success === true;
-            mt5Online = Boolean(localData.mt5Connected);
+            localOnline = localData.bridgeReachable === true || localData.localBridge === 'ONLINE';
+            const localHbAge =
+              typeof localData.heartbeatAgeMs === 'number' && Number.isFinite(localData.heartbeatAgeMs) && localData.heartbeatAgeMs >= 0
+                ? localData.heartbeatAgeMs
+                : null;
+            const localHbFresh = typeof localData.eaHeartbeatFresh === 'boolean'
+              ? localData.eaHeartbeatFresh
+              : (localHbAge !== null && localHbAge <= HEARTBEAT_EXPIRED_THRESHOLD_MS);
+            const localTermConnected =
+              localData.terminalConnected === true ||
+              localData.terminal?.terminalConnected === true ||
+              localData.terminal?.connected === true;
+            mt5Online = Boolean(localData.mt5Connected === true && localTermConnected && localHbFresh);
             isRemote = false;
           }
         }
@@ -93,11 +114,24 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
           });
           if (remoteRes.ok) {
             const remoteData = await remoteRes.json();
-            if (remoteData.connected && remoteData.success) {
-              data = remoteData;
-              localOnline = true;
-              mt5Online = true;
-              isRemote = true;
+            if (remoteData && remoteData.success) {
+              const remoteReachable = Boolean(remoteData.connected === true || remoteData.bridgeReachable === true);
+              const remoteHbAge =
+                typeof remoteData.heartbeatAgeMs === 'number' && Number.isFinite(remoteData.heartbeatAgeMs) && remoteData.heartbeatAgeMs >= 0
+                  ? remoteData.heartbeatAgeMs
+                  : null;
+              const remoteHbFresh = typeof remoteData.eaHeartbeatFresh === 'boolean'
+                ? remoteData.eaHeartbeatFresh
+                : (remoteHbAge !== null && remoteHbAge <= HEARTBEAT_EXPIRED_THRESHOLD_MS);
+              const remoteTermConnected = remoteData.terminalConnected === true;
+              const remoteMt5Live = Boolean(remoteReachable && remoteTermConnected && remoteHbFresh);
+
+              if (remoteMt5Live || (!localOnline && remoteReachable)) {
+                data = remoteData;
+                localOnline = remoteReachable;
+                mt5Online = remoteMt5Live;
+                isRemote = true;
+              }
             }
           }
         } catch (e) {
@@ -105,21 +139,66 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
         }
       }
 
-      if (data) {
-        localOnline = isRemote ? false : (data.localBridge === 'ONLINE' || data.success === true);
-        mt5Online = isRemote ? Boolean(data.connected) : Boolean(data.mt5Connected);
-      }
-
-      // Check if bridge explicitly reported terminal disconnect
-      const explicitDisconnect = Boolean(
+      // Derive explicit truth flags strictly from upstream evidence (bridge health alone != MT5 live)
+      const bridgeReachable = Boolean(
         data && (
+          isRemote
+            ? (data.connected === true || data.bridgeReachable === true)
+            : (data.bridgeReachable === true || data.localBridge === 'ONLINE')
+        )
+      );
+      localOnline = bridgeReachable;
+
+      // Check if bridge explicitly reported a CONFIRMED terminal disconnect.
+      // During transient CONNECTION_UNSTABLE confirmation window (1-2 false heartbeats),
+      // let anti-flap hysteresis hold DEGRADED/RECOVERING instead of snapping immediately to OFFLINE.
+      const isTransientUnstable = Boolean(
+        data &&
+        (data.state === 'CONNECTION_UNSTABLE' || data.disconnectPending === true)
+      );
+      const explicitDisconnect = Boolean(
+        data &&
+        !isTransientUnstable &&
+        (
           (data.terminal && (data.terminal.connected === false || data.terminal.terminalConnected === false)) ||
           data.terminalConnected === false
         )
       );
 
+      const rawHeartbeatAge =
+        data && typeof data.heartbeatAgeMs === 'number' && Number.isFinite(data.heartbeatAgeMs) && data.heartbeatAgeMs >= 0
+          ? data.heartbeatAgeMs
+          : null;
+
+      const hasAnyHeartbeat = Boolean(
+        data && (
+          data.lastHeartbeat ||
+          rawHeartbeatAge !== null ||
+          (typeof data.heartbeatCount === 'number' && data.heartbeatCount > 0)
+        )
+      );
+
+      const eaHeartbeatFresh = Boolean(
+        data && (
+          typeof data.eaHeartbeatFresh === 'boolean'
+            ? data.eaHeartbeatFresh
+            : (rawHeartbeatAge !== null && rawHeartbeatAge <= HEARTBEAT_EXPIRED_THRESHOLD_MS)
+        )
+      );
+
+      const terminalConnected = Boolean(
+        data &&
+        !explicitDisconnect &&
+        (
+          data.terminalConnected === true ||
+          data.terminal?.terminalConnected === true ||
+          data.terminal?.connected === true
+        )
+      );
+
+      mt5Online = Boolean(data && bridgeReachable && terminalConnected && eaHeartbeatFresh && (isRemote ? true : data.mt5Connected === true));
+
       // Evaluate connectivity through deterministic anti-flap hysteresis policy
-      const rawHeartbeatAge = data && typeof data.heartbeatAgeMs === 'number' ? data.heartbeatAgeMs : null;
       const connEval = evaluateConnectivityStatus({
         isAuthoritativeConnected: Boolean(data && mt5Online),
         heartbeatAgeMs: rawHeartbeatAge,
@@ -138,23 +217,32 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
       // Drop stale out-of-order response
       if (currentGen !== telemetryGenRef.current) return;
 
-      if (!data || (!localOnline && !mt5Online)) {
+      if (!data || (!bridgeReachable && !mt5Online)) {
         if (connEval.isInGracePeriod && connEval.isMt5Connected) {
-          // Grace period: keep previous telemetry alive, preserve mt5Connected: true, mark DEGRADED
+          // Grace period: keep previous telemetry alive, mark DEGRADED / STALE
           setTelemetry(prev => ({
             ...prev,
             connectionStatus: 'DEGRADED',
+            telemetryStatus: 'STALE',
             statusLabel: connEval.statusLabel,
+            diagnosticReason: 'SYNC_RETRY_GRACE_PERIOD',
             isInGracePeriod: true,
             mt5Connected: true,
             localBridgeOnline: true,
-            state: prev.operatingMode === 'READ_ONLY' || prev.readOnlyLockActive ? 'CONNECTED_READ_ONLY' : 'CONNECTED_DEMO_EXECUTION',
+            bridgeReachable: true,
+            state: 'CONNECTED_DEGRADED',
             lastSyncTimestamp: Date.now()
           }));
         } else {
           setTelemetry(prev => ({
             ...prev,
             localBridgeOnline: false,
+            bridgeReachable: false,
+            terminalConnected: false,
+            eaHeartbeatFresh: false,
+            liveQuotesAvailable: false,
+            telemetryStatus: 'OFFLINE',
+            diagnosticReason: data?.diagnosticReason || 'BRIDGE_UNREACHABLE',
             mt5Connected: false,
             connectionStatus: 'OFFLINE',
             statusLabel: connEval.statusLabel,
@@ -170,6 +258,17 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       // Format quotes map
       const allQuotes: Record<string, any> = data.allQuotes || data.quotes || {};
+      const liveQuotesAvailable = typeof data.liveQuotesAvailable === 'boolean'
+        ? Boolean(data.liveQuotesAvailable && mt5Online)
+        : Boolean(
+            mt5Online &&
+            Object.values(allQuotes).some((q: any) => {
+              if (!q || typeof q !== 'object') return false;
+              const bid = Number(q.bid);
+              const ask = Number(q.ask);
+              return bid > 0 && ask > 0 && q.isStale !== true && q.freshness !== 'STALE' && q.freshness !== 'SESSION_CLOSED';
+            })
+          );
 
       // Hydrate symbolDirectory from verified broker symbol inventory (either symbols array or quotes keys)
       const brokerSymbols: string[] = Array.isArray(data.symbols) && data.symbols.length > 0
@@ -180,11 +279,9 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
         symbolDirectory.discoverFromBrokerSymbols(brokerSymbols);
       }
 
-      // Execution policy: Real accounts strictly HARD LOCKED to READ_ONLY.
-      // Demo accounts with V2 reflect DEMO_EXECUTION accurately.
-      const isRealAccount = data.account?.tradeMode === 'REAL' || data.accountMode === 'REAL' || (data.terminal && data.terminal.operatingMode === 'REAL');
-      const opMode: 'READ_ONLY' | 'DEMO_EXECUTION' = isRealAccount ? 'READ_ONLY' : (data.operatingMode || 'DEMO_EXECUTION');
-      const isReadOnly = isRealAccount || opMode === 'READ_ONLY';
+      // Execution policy: Strictly enforce canonical READ_ONLY policy (no auto-arming execution).
+      const opMode: 'READ_ONLY' = CANONICAL_EXECUTION_MODE;
+      const isReadOnly = true;
 
       // Transform authentic account only when provided by upstream telemetry
       const rawAccount = data.account || (data.maskedAccount || data.balance != null || data.equity != null || data.tradeMode != null ? {
@@ -204,11 +301,11 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
       // Terminal status: preserve authentic terminal telemetry if provided, otherwise null
       const terminalStatus = data.terminal ? {
-        terminalConnected: Boolean(data.terminal.connected ?? data.terminal.terminalConnected ?? mt5Online),
-        brokerConnected: Boolean(data.terminal.brokerConnected ?? data.terminal.connected ?? mt5Online),
-        brokerName: data.terminal.brokerName || data.broker || '',
-        brokerServer: data.terminal.brokerServer || data.server || '',
-        terminalBuild: Number(data.terminal.terminalBuild || 0),
+        terminalConnected: Boolean(mt5Online && terminalConnected && eaHeartbeatFresh),
+        brokerConnected: Boolean(mt5Online && terminalConnected && eaHeartbeatFresh),
+        brokerName: data.terminal.brokerName || data.terminal.broker || data.broker || '',
+        brokerServer: data.terminal.brokerServer || data.terminal.server || data.server || '',
+        terminalBuild: Number(data.terminal.terminalBuild || data.terminal.build || 0),
         tradeAllowed: Boolean(data.terminal.tradeAllowed),
         tradeExpert: Boolean(data.terminal.tradeExpert),
         pingToBrokerMs: typeof data.terminal.pingToBrokerMs === 'number'
@@ -219,12 +316,59 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
         lastHeartbeat: data.terminal.lastHeartbeat || data.lastHeartbeat || ''
       } : null;
 
-      const effectiveMt5Connected = connEval.isMt5Connected;
-      const connectionState = connEval.state === 'DEGRADED'
-        ? 'CONNECTED_DEGRADED'
-        : isRealAccount
-        ? 'CONNECTED_READ_ONLY'
-        : (data.state || (effectiveMt5Connected ? 'CONNECTED_DEMO_EXECUTION' : localOnline ? 'MT5_OFFLINE' : 'BRIDGE_OFFLINE'));
+      // Classify explicit dashboard telemetry status:
+      // LIVE | BRIDGE_ONLINE_NO_EA | TERMINAL_DISCONNECTED | STALE | OFFLINE
+      let telemetryStatus: MT5TelemetryStatus;
+      let diagnosticReason: string = data.diagnosticReason || '';
+
+      if (mt5Online && connEval.state === 'ONLINE' && !connEval.isInGracePeriod) {
+        telemetryStatus = 'LIVE';
+        diagnosticReason = diagnosticReason || (liveQuotesAvailable ? 'LIVE_TELEMETRY_ACTIVE' : 'CONNECTED_NO_LIVE_QUOTES');
+      } else if (connEval.isInGracePeriod && connEval.isMt5Connected) {
+        telemetryStatus = 'STALE';
+        diagnosticReason = diagnosticReason || 'SYNC_RETRY_GRACE_PERIOD';
+      } else if (bridgeReachable && !hasAnyHeartbeat && !explicitDisconnect) {
+        telemetryStatus = 'BRIDGE_ONLINE_NO_EA';
+        diagnosticReason = diagnosticReason || 'NO_EA_HEARTBEAT';
+      } else if (bridgeReachable && (explicitDisconnect || (hasAnyHeartbeat && eaHeartbeatFresh && !terminalConnected))) {
+        telemetryStatus = 'TERMINAL_DISCONNECTED';
+        diagnosticReason = diagnosticReason || 'MT5_TERMINAL_DISCONNECTED';
+      } else if (bridgeReachable && hasAnyHeartbeat && !eaHeartbeatFresh) {
+        telemetryStatus = 'STALE';
+        diagnosticReason = diagnosticReason || 'EA_HEARTBEAT_STALE';
+      } else if (mt5Online && connEval.state === 'DEGRADED') {
+        telemetryStatus = 'STALE';
+        diagnosticReason = diagnosticReason || 'EA_HEARTBEAT_AGING';
+      } else if (bridgeReachable) {
+        telemetryStatus = 'BRIDGE_ONLINE_NO_EA';
+        diagnosticReason = diagnosticReason || 'NO_EA_HEARTBEAT';
+      } else {
+        telemetryStatus = 'OFFLINE';
+        diagnosticReason = diagnosticReason || 'BRIDGE_UNREACHABLE';
+      }
+
+      const effectiveMt5Connected = telemetryStatus === 'LIVE' || (connEval.isInGracePeriod && connEval.isMt5Connected);
+      const connectionState =
+        telemetryStatus === 'LIVE'
+          ? (isReadOnly ? 'CONNECTED_READ_ONLY' : (data.state || 'CONNECTED_READ_ONLY'))
+          : telemetryStatus === 'BRIDGE_ONLINE_NO_EA'
+          ? 'BRIDGE_ONLINE_NO_EA'
+          : telemetryStatus === 'TERMINAL_DISCONNECTED'
+          ? 'TERMINAL_DISCONNECTED'
+          : telemetryStatus === 'STALE'
+          ? (connEval.isMt5Connected ? 'CONNECTED_DEGRADED' : 'STALE')
+          : 'MT5_OFFLINE';
+
+      const statusLabel =
+        telemetryStatus === 'LIVE'
+          ? 'LIVE'
+          : telemetryStatus === 'BRIDGE_ONLINE_NO_EA'
+          ? 'BRIDGE_ONLINE_NO_EA'
+          : telemetryStatus === 'TERMINAL_DISCONNECTED'
+          ? 'TERMINAL_DISCONNECTED'
+          : telemetryStatus === 'STALE'
+          ? (connEval.isInGracePeriod ? connEval.statusLabel : 'STALE')
+          : 'OFFLINE';
 
       const transportLabel = isRemote
         ? (data.transport || 'SECURE_RELAY (WSS)')
@@ -235,15 +379,21 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
         const allPendingOrders = Array.isArray(data.allPendingOrders) ? data.allPendingOrders : (Array.isArray(data.orders) ? data.orders : (prev.allPendingOrders || []));
 
         return {
-          localBridgeOnline: localOnline,
+          localBridgeOnline: bridgeReachable,
+          bridgeReachable,
+          terminalConnected: Boolean(terminalConnected && eaHeartbeatFresh),
+          eaHeartbeatFresh,
+          liveQuotesAvailable,
+          diagnosticReason,
+          telemetryStatus,
           mt5Connected: effectiveMt5Connected,
           isRemote,
           state: connectionState,
           connectionStatus: connEval.state,
-          statusLabel: connEval.statusLabel,
+          statusLabel,
           isInGracePeriod: connEval.isInGracePeriod,
           transport: transportLabel,
-          heartbeatAgeMs: data.heartbeatAgeMs ?? null,
+          heartbeatAgeMs: rawHeartbeatAge,
           lastHeartbeat: data.lastHeartbeat ?? null,
           terminal: terminalStatus || (effectiveMt5Connected ? prev.terminal : null),
           account: accountContext || (effectiveMt5Connected ? prev.account : null),
@@ -274,17 +424,26 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
         setTelemetry(prev => ({
           ...prev,
           connectionStatus: 'DEGRADED',
+          telemetryStatus: 'STALE',
           statusLabel: connEval.statusLabel,
+          diagnosticReason: 'SYNC_RETRY_GRACE_PERIOD',
           isInGracePeriod: true,
           mt5Connected: true,
           localBridgeOnline: true,
-          state: prev.operatingMode === 'READ_ONLY' || prev.readOnlyLockActive ? 'CONNECTED_READ_ONLY' : 'CONNECTED_DEMO_EXECUTION',
+          bridgeReachable: true,
+          state: 'CONNECTED_DEGRADED',
           lastSyncTimestamp: Date.now()
         }));
       } else {
         setTelemetry((prev) => ({
           ...prev,
           localBridgeOnline: false,
+          bridgeReachable: false,
+          terminalConnected: false,
+          eaHeartbeatFresh: false,
+          liveQuotesAvailable: false,
+          telemetryStatus: 'OFFLINE',
+          diagnosticReason: 'TELEMETRY_FETCH_FAILED',
           mt5Connected: false,
           isRemote: false,
           connectionStatus: 'OFFLINE',
@@ -299,20 +458,40 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
   }, []);
 
-  // Poll every 3 seconds, and when tab regains focus
+  // Poll at 3s when healthy; apply bounded exponential backoff (up to 10s) when offline; reset on tab focus
   useEffect(() => {
-    refreshTelemetry();
-    const interval = setInterval(refreshTelemetry, 3000);
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const failures = consecutiveFailuresRef.current;
+      const delay =
+        connectionStateRef.current === 'OFFLINE' && failures > 0
+          ? Math.min(Math.round(3000 * Math.pow(1.5, Math.min(failures - 1, 4))), 10000)
+          : 3000;
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = setTimeout(runPoll, delay);
+    };
+
+    const runPoll = async () => {
+      await refreshTelemetry();
+      scheduleNext();
+    };
+
+    runPoll();
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        refreshTelemetry();
+      if (document.visibilityState === 'visible' && !cancelled) {
+        if (pollTimer) clearTimeout(pollTimer);
+        runPoll();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
-      clearInterval(interval);
+      cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [refreshTelemetry]);
@@ -353,6 +532,7 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
     () => ({
       telemetry,
       activeTelemetry,
+      telemetryStatus: telemetry.telemetryStatus || 'OFFLINE',
       isMt5Connected: telemetry.mt5Connected,
       isLocalBridgeOnline: telemetry.localBridgeOnline,
       refreshTelemetry,

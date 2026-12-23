@@ -25,7 +25,7 @@ enum ENUM_V2_OPERATING_MODE
    V2_MODE_READ_ONLY      = 1  // READ ONLY (Telemetry & Specs Only)
 };
 
-input ENUM_V2_OPERATING_MODE InpOperatingMode = V2_MODE_DEMO_EXECUTION;
+input ENUM_V2_OPERATING_MODE InpOperatingMode = V2_MODE_READ_ONLY;
 
 //--- State variables
 datetime g_last_specs_time     = 0;
@@ -329,123 +329,8 @@ void PushPositionsTelemetry()
 //+------------------------------------------------------------------+
 void PollExecutionCommands()
 {
-   // Safety Guard 1: Hard lock on REAL account
-   if(g_is_real_account)
-   {
-      Print("[FEF-V2 SAFETY] Real account detected. Order execution disabled.");
-      return;
-   }
-
-   // Safety Guard 2: Mode must be DEMO_EXECUTION
-   if(InpOperatingMode != V2_MODE_DEMO_EXECUTION) return;
-
-   string resp;
-   int status = HttpSend("GET", "/v2/execution/poll", "", resp);
-   if(status != 200 || StringLen(resp) == 0) return;
-
-   // Check typed envelope
-   bool hasCommand = JsonExtractBool(resp, "hasCommand");
-   if(!hasCommand) return; // No pending command
-
-   // Extract command object
-   int cmdStart = StringFind(resp, "\"command\":{");
-   if(cmdStart < 0) return;
-   string cmdJson = StringSubstr(resp, cmdStart);
-
-   string executionId = JsonExtractString(cmdJson, "executionId");
-   string canonicalSym= JsonExtractString(cmdJson, "symbol");
-   string side        = JsonExtractString(cmdJson, "side");
-   double volume      = JsonExtractDouble(cmdJson, "volume");
-   double reqPrice    = JsonExtractDouble(cmdJson, "requestedPrice");
-   double sl          = JsonExtractDouble(cmdJson, "stopLoss");
-   double tp          = JsonExtractDouble(cmdJson, "takeProfit");
-   int slippage       = (int)JsonExtractDouble(cmdJson, "slippagePoints");
-   ulong magic        = (ulong)JsonExtractDouble(cmdJson, "magicNumber");
-   if(magic == 0) magic = InpMagicNumber;
-
-   PrintFormat("[FEF-V2 EXEC] Received command: ID=%s, Sym=%s, Side=%s, Vol=%.2f, Price=%.5f",
-      executionId, canonicalSym, side, volume, reqPrice);
-
-   // 1. Send Explicit ACK immediately
-   string ackJson = StringFormat("{\"executionId\":\"%s\",\"terminalId\":\"MT5_V2\",\"receivedAt\":%lld}",
-      executionId, (long)TimeCurrent() * 1000);
-   string ackResp;
-   HttpSend("POST", "/v2/execution/ack", ackJson, ackResp);
-
-   // 2. Resolve broker symbol
-   string brokerSym = ResolveBrokerSymbol(canonicalSym);
-   if(!SymbolSelect(brokerSym, true))
-   {
-      string failJson = StringFormat("{\"executionId\":\"%s\",\"status\":\"REJECTED\",\"failureReasonCode\":\"SYMBOL_UNAVAILABLE_ON_BROKER\",\"executedAt\":%lld}",
-         executionId, (long)TimeCurrent() * 1000);
-      string fResp;
-      HttpSend("POST", "/v2/execution/result", failJson, fResp);
-      return;
-   }
-
-   // 3. Prepare MqlTradeRequest
-   MqlTick currentTick;
-   if(!SymbolInfoTick(brokerSym, currentTick))
-   {
-      string failJson = StringFormat("{\"executionId\":\"%s\",\"status\":\"REJECTED\",\"failureReasonCode\":\"TICK_DATA_UNAVAILABLE\",\"executedAt\":%lld}",
-         executionId, (long)TimeCurrent() * 1000);
-      string fResp;
-      HttpSend("POST", "/v2/execution/result", failJson, fResp);
-      return;
-   }
-
-   MqlTradeRequest request;
-   MqlTradeResult  result;
-   ZeroMemory(request);
-   ZeroMemory(result);
-
-   request.action   = TRADE_ACTION_DEAL;
-   request.symbol   = brokerSym;
-   request.volume   = volume;
-   request.type     = (side == "BUY" ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
-   request.price    = (side == "BUY" ? currentTick.ask : currentTick.bid);
-   request.sl       = sl;
-   request.tp       = tp;
-   request.deviation= slippage > 0 ? slippage : 10;
-   request.magic    = magic;
-   request.comment  = "CORTEX-V2:" + StringSubstr(executionId, 0, 15);
-   request.type_filling = ORDER_FILLING_IOC;
-
-   // Adjust filling mode if broker does not support IOC
-   uint filling = (uint)SymbolInfoInteger(brokerSym, SYMBOL_FILLING_MODE);
-   if((filling & SYMBOL_FILLING_IOC) == 0)
-   {
-      if((filling & SYMBOL_FILLING_FOK) != 0) request.type_filling = ORDER_FILLING_FOK;
-      else request.type_filling = ORDER_FILLING_RETURN;
-   }
-
-   // 4. Send Order to MT5 Broker
-   ResetLastError();
-   bool sent = OrderSend(request, result);
-   int lastErr = GetLastError();
-
-   bool filled = (sent && (result.retcode == TRADE_RETCODE_DONE || result.retcode == TRADE_RETCODE_PLACED));
-
-   PrintFormat("[FEF-V2 EXEC RESULT] ID=%s Sent=%s Retcode=%d Order=%lld Price=%.5f Vol=%.2f Err=%d",
-      executionId, (sent ? "TRUE" : "FALSE"), result.retcode, result.order, result.price, result.volume, lastErr);
-
-   // 5. Report Result back to Bridge V2
-   string resultStatus = filled ? "FILLED" : "REJECTED";
-   string resultJson = StringFormat(
-      "{\"executionId\":\"%s\",\"status\":\"%s\",\"ticket\":%lld,\"fillPrice\":%.5f,\"filledVolume\":%.4f,\"retcode\":%d,\"comment\":\"%s\",\"executedAt\":%lld,\"failureReasonCode\":\"%s\"}",
-      executionId,
-      resultStatus,
-      result.order,
-      result.price,
-      result.volume,
-      result.retcode,
-      JsonEscape(result.comment),
-      (long)TimeCurrent() * 1000,
-      filled ? "" : StringFormat("MT5_RETCODE_%d", result.retcode)
-   );
-
-   string rResp;
-   HttpSend("POST", "/v2/execution/result", resultJson, rResp);
+   // Canonical Global READ_ONLY Lock: All order submission paths are disabled in V2.
+   return;
 }
 
 //+------------------------------------------------------------------+

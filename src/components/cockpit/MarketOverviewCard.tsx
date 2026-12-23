@@ -55,7 +55,7 @@ export const MarketOverviewCard: React.FC = () => {
     telemetry.allQuotes[activeAsset.symbol];
 
   // Update sticky quote cache when fresh valid broker quote arrives
-  if (isMt5Connected && incomingBrokerQuote && incomingBrokerQuote.bid > 0) {
+  if (mounted && isMt5Connected && incomingBrokerQuote && incomingBrokerQuote.bid > 0) {
     stickyQuoteRef.current = {
       symbol: canonicalUpper,
       quote: incomingBrokerQuote,
@@ -65,6 +65,7 @@ export const MarketOverviewCard: React.FC = () => {
 
   // Use current incoming quote, or sticky cached quote if within display stale tolerance (30s)
   const isCachedQuoteValid = Boolean(
+    mounted &&
     stickyQuoteRef.current &&
     stickyQuoteRef.current.symbol === canonicalUpper &&
     (Date.now() - stickyQuoteRef.current.cachedAt) <= QUOTE_DISPLAY_STALE_THRESHOLD_MS
@@ -76,7 +77,7 @@ export const MarketOverviewCard: React.FC = () => {
     ? stickyQuoteRef.current!.quote
     : null;
 
-  const brokerCanonical = (isMt5Connected && brokerQuote && brokerQuote.bid > 0)
+  const brokerCanonical = (mounted && isMt5Connected && brokerQuote && brokerQuote.bid > 0)
     ? buildCanonicalFromBrokerQuote(
         activeAsset.symbol,
         brokerQuote,
@@ -107,9 +108,12 @@ export const MarketOverviewCard: React.FC = () => {
     isMt5Connected && brokerCanonical && (isBrokerDisplayEligible || isRemoteRelay)
   );
 
-  const priceDisplay = isForex
+  const isPriceUnavailable = !isBrokerConnected && (activeAsset.price <= 0 || (activeAsset as any).source === 'UNAVAILABLE');
+  const priceDisplay = isPriceUnavailable
+    ? 'N/A'
+    : isForex
     ? `$${activeAsset.price.toFixed(4)}`
-    : `$${activeAsset.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+    : `$${activeAsset.price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
 
   const parityProfile = useMemo(() => getInstrumentParityProfile(activeAsset?.symbol || ''), [activeAsset?.symbol]);
 
@@ -133,9 +137,10 @@ export const MarketOverviewCard: React.FC = () => {
       d1Candles: d1Candles,
       d1Provenance: candleProvenance || (activeAsset as any).source,
       d1Provider: candleProvider || activeAsset.provider,
-      nowMs: Date.now(),
+      nowMs: mounted ? Date.now() : 0,
     });
   }, [
+    mounted,
     activeAsset.symbol,
     activeAsset.category,
     activeAsset.price,
@@ -332,9 +337,9 @@ export const MarketOverviewCard: React.FC = () => {
 
           <div className="text-right text-[9px] text-gray-300 space-y-0.5 font-mono">
             <div>Spread: <span className="text-cyan-300 font-bold">{isBrokerConnected && brokerCanonical && brokerCanonical.ask != null && brokerCanonical.bid != null ? `${brokerCanonical.spread} pts ($${(brokerCanonical.ask - brokerCanonical.bid).toFixed(brokerCanonical.digits)} USD)` : 'UNAVAILABLE'}</span></div>
-            <div>Day Open: <span className="text-white font-bold">{dailyStats.isVerified && dailyStats.open != null ? (isForex ? dailyStats.open.toFixed(4) : dailyStats.open.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })) : <span className="text-gray-500 font-bold" title={dailyStats.reason || dailyStats.statusLabel}>—</span>}</span></div>
-            <div>Day High: <span className="text-white font-bold">{dailyStats.isVerified && dailyStats.high != null ? (isForex ? dailyStats.high.toFixed(4) : dailyStats.high.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })) : <span className="text-gray-500 font-bold" title={dailyStats.reason || dailyStats.statusLabel}>—</span>}</span></div>
-            <div>Day Low: <span className="text-white font-bold">{dailyStats.isVerified && dailyStats.low != null ? (isForex ? dailyStats.low.toFixed(4) : dailyStats.low.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })) : <span className="text-gray-500 font-bold" title={dailyStats.reason || dailyStats.statusLabel}>—</span>}</span></div>
+            <div>Day Open: <span className="text-white font-bold">{dailyStats.isVerified && dailyStats.open != null ? (isForex ? dailyStats.open.toFixed(4) : dailyStats.open.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })) : <span className="text-gray-500 font-bold" title={dailyStats.reason || dailyStats.statusLabel}>—</span>}</span></div>
+            <div>Day High: <span className="text-white font-bold">{dailyStats.isVerified && dailyStats.high != null ? (isForex ? dailyStats.high.toFixed(4) : dailyStats.high.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })) : <span className="text-gray-500 font-bold" title={dailyStats.reason || dailyStats.statusLabel}>—</span>}</span></div>
+            <div>Day Low: <span className="text-white font-bold">{dailyStats.isVerified && dailyStats.low != null ? (isForex ? dailyStats.low.toFixed(4) : dailyStats.low.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })) : <span className="text-gray-500 font-bold" title={dailyStats.reason || dailyStats.statusLabel}>—</span>}</span></div>
             <div>Status: <span className={assetProfile.sessionState?.isOpen ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>{assetProfile.sessionState?.statusLabel || assetProfile.session}</span></div>
           </div>
         </div>

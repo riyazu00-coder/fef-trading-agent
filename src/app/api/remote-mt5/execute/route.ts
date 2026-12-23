@@ -11,8 +11,11 @@ import { RemoteExecutionCommand, RemoteExecutionResult } from '@/lib/remote/remo
 import {
   CANONICAL_EXECUTION_MODE,
   isMt5OrderTransportAllowed,
+  evaluateServerRiskGuardian,
   READ_ONLY_EXECUTION_ERROR,
 } from '@/lib/execution/execution-policy';
+import { mt5HttpClient } from '@/lib/bridge/mt5-http-client';
+import { getInstrumentContractSpec } from '@/lib/calculator/position-size-calculator';
 import { verifySessionToken } from '@/lib/licensing/member-session-token';
 import { licenseService } from '@/lib/licensing/license-service';
 
@@ -43,7 +46,7 @@ export async function POST(req: NextRequest) {
     }, { status: 401 });
   }
 
-  const member = licenseService.getMemberById(verified.memberId);
+  const member = await licenseService.getMemberById(verified.memberId);
   if (!member || member.status !== 'ACTIVE') {
     return NextResponse.json({
       success: false,
@@ -106,7 +109,11 @@ export async function POST(req: NextRequest) {
       }, { status: 403 });
     }
 
-    // 3. Central Protection Validation Gate
+    // 3. Central Protection Validation Gate (requires live broker quote — fail-closed)
+    const liveStatus = await mt5HttpClient.getStatus();
+    const quoteRes = await mt5HttpClient.getQuote(String(body.symbol || ''));
+    const liveBrokerQuote = quoteRes.success && quoteRes.data ? quoteRes.data : null;
+
     const protectionResult = validateTradeProtection({
       symbol: body.symbol,
       direction: body.direction,
@@ -115,6 +122,8 @@ export async function POST(req: NextRequest) {
       tp1: Number(body.tp1 || body.tp || 0),
       tp2: body.tp2 ? Number(body.tp2) : undefined,
       tp3: body.tp3 ? Number(body.tp3) : undefined,
+      brokerQuote: liveBrokerQuote,
+      requireBrokerQuote: true,
     });
 
     if (!protectionResult.valid) {
@@ -127,6 +136,32 @@ export async function POST(req: NextRequest) {
         },
         timestamp: Date.now(),
       }, { status: 400 });
+    }
+
+    // 3a. Authoritative Risk Guardian Gate (account pinning, 0.50% risk, -2.0% drawdown)
+    const specInfo = getInstrumentContractSpec(String(body.symbol || ''));
+    const riskCheck = evaluateServerRiskGuardian({
+      account: liveStatus?.account
+        ? {
+            broker: liveStatus.account.broker || liveStatus.terminal?.broker,
+            server: liveStatus.account.server || liveStatus.terminal?.server,
+            maskedLogin: liveStatus.account.maskedLogin || liveStatus.terminal?.accountLogin,
+            equity: Number(liveStatus.account.equity),
+            balance: Number(liveStatus.account.balance),
+          }
+        : null,
+      volume: Number(body.volume),
+      entryPrice: Number(body.priceBasis || body.entry || 0),
+      slPrice: Number(body.sl || 0),
+      contractSize: Number(specInfo?.contractSize),
+    });
+    if (!riskCheck.allowed) {
+      return NextResponse.json({
+        success: false,
+        status: 'REJECTED',
+        error: riskCheck.error,
+        timestamp: Date.now(),
+      }, { status: 403 });
     }
 
     // 3b. Phase 2D: Blueprint Provenance Gate

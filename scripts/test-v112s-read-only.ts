@@ -74,7 +74,7 @@ async function main() {
   const downstreamHttpResult = await http.sendCommand('PLACE_ORDER', { humanApproved: true }, 'XAUUSD');
   check(downstreamHttpResult.error?.code === 'GLOBAL_READ_ONLY_LOCK', 'downstream MT5 HTTP client strictly enforces GLOBAL_READ_ONLY_LOCK before transport');
 
-  const relaySource = fs.readFileSync(path.resolve('relay-deploy/fef-remote-relay-service.js'), 'utf8');
+  const relaySource = fs.readFileSync(path.resolve('relay-deploy/fef-remote-relay-service.js'), 'utf8').replace(/\r\n/g, '\n');
   const connectorSource = fs.readFileSync(path.resolve('scripts/fef-local-connector-agent.js'), 'utf8');
   const eaSource = fs.readFileSync(path.resolve('mql5/Experts/FEF_HTTP_Bridge.mq5'), 'utf8');
   const simulatorSource = fs.readFileSync(path.resolve('src/lib/bridge/engineering-demo-transport.ts'), 'utf8');

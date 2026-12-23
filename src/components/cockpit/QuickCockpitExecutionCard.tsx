@@ -54,6 +54,7 @@ export function getAssetDefaultPips(symbol: string, category?: string): { slPips
 export const QuickCockpitExecutionCard: React.FC = () => {
   const { activeSymbol, activeAsset, assetProfile } = useActiveAsset();
   const { telemetry, activeTelemetry, isMt5Connected, refreshTelemetry } = useMT5Telemetry();
+  const isExecutionLocked = telemetry.operatingMode === 'READ_ONLY' || telemetry.readOnlyLockActive;
 
   // Contract specification & precision
   const spec = useMemo(() => getInstrumentContractSpec(activeSymbol), [activeSymbol]);
@@ -98,6 +99,7 @@ export const QuickCockpitExecutionCard: React.FC = () => {
   } | null>(null);
 
   const [isDispatching, setIsDispatching] = useState<boolean>(false);
+  const [humanConfirmed, setHumanConfirmed] = useState<boolean>(false);
   const [executionResult, setExecutionResult] = useState<{
     success: boolean;
     ticket?: number | string;
@@ -148,8 +150,16 @@ export const QuickCockpitExecutionCard: React.FC = () => {
   const lotChips = [0.01, 0.05, 0.10, 0.50, 1.00];
   const pipChips = [20, 30, 50, 100];
 
-  // Initiate order trigger
+  // Initiate order trigger (strictly blocked while READ_ONLY)
   const handleInitiateOrder = useCallback((dir: 'BUY' | 'SELL') => {
+    if (isExecutionLocked) {
+      setToast({
+        type: 'error',
+        message: 'READ ONLY — ORDER EXECUTION BLOCKED. Planning only.'
+      });
+      return;
+    }
+
     const entryPrice = dir === 'BUY' ? currentAsk : currentBid;
     const slPrice = dir === 'BUY' ? buySlPrice : sellSlPrice;
     const tpPrice = dir === 'BUY' ? buyTpPrice : sellTpPrice;
@@ -196,6 +206,7 @@ export const QuickCockpitExecutionCard: React.FC = () => {
     }
 
     setExecutionResult(null);
+    setHumanConfirmed(false);
     setPendingOrder({
       direction: dir,
       price: entryPrice,
@@ -203,7 +214,7 @@ export const QuickCockpitExecutionCard: React.FC = () => {
       tp: tpPrice,
       volume: lotSize,
     });
-  }, [currentAsk, currentBid, buySlPrice, buyTpPrice, sellSlPrice, sellTpPrice, lotSize]);
+  }, [isExecutionLocked, currentAsk, currentBid, buySlPrice, buyTpPrice, sellSlPrice, sellTpPrice, lotSize]);
 
   // Live dynamic pip re-anchoring in modal
   const liveModalLevels = useMemo(() => {
@@ -221,9 +232,9 @@ export const QuickCockpitExecutionCard: React.FC = () => {
     });
   }, [pendingOrder, liveQuote, precision]);
 
-  // Confirm and dispatch order
+  // Confirm and dispatch order (fail-closed: blocked in READ_ONLY & requires explicit human confirmation)
   const handleConfirmDispatch = async () => {
-    if (!pendingOrder) return;
+    if (!pendingOrder || isExecutionLocked || !humanConfirmed) return;
     setIsDispatching(true);
 
     try {
@@ -265,8 +276,7 @@ export const QuickCockpitExecutionCard: React.FC = () => {
           takeProfit: reanchored.tp1,
           plannedPrice: pendingOrder.price,
           magic: 888123,
-          humanApproved: true,
-          tradeMode: 'DEMO',
+          humanApproved: humanConfirmed,
         },
       };
 
@@ -558,20 +568,20 @@ export const QuickCockpitExecutionCard: React.FC = () => {
         </div>
       </div>
 
-      {/* High-Contrast Dual Execution Buttons */}
+      {/* High-Contrast Dual Execution Buttons (STRICTLY DISABLED IN READ_ONLY) */}
       <div className="grid grid-cols-2 gap-2.5 pt-1">
         {/* SELL Button */}
         <button
           onClick={() => handleInitiateOrder('SELL')}
-          disabled={!assetProfile.tradeExecutable}
+          disabled={isExecutionLocked || !assetProfile.tradeExecutable}
           className={`p-3 rounded-xl font-black text-xs transition-all flex flex-col items-center justify-center space-y-0.5 cursor-pointer border ${
-            !assetProfile.tradeExecutable
+            isExecutionLocked || !assetProfile.tradeExecutable
               ? 'bg-gray-800/40 text-gray-500 border-white/5 cursor-not-allowed opacity-50'
               : 'bg-gradient-to-b from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600 text-white border-rose-400/50 shadow-[0_0_15px_rgba(244,63,94,0.3)] hover:shadow-[0_0_22px_rgba(244,63,94,0.5)] active:scale-[0.98]'
           }`}
         >
           <div className="flex items-center space-x-1.5 text-sm sm:text-base">
-            <span>▼</span>
+            <span>{isExecutionLocked ? '🔒' : '▼'}</span>
             <span>SELL @ {currentBid > 0 ? currentBid.toFixed(precision) : '--'}</span>
           </div>
           <span className="text-[9.5px] font-normal text-rose-200/90 font-mono">
@@ -582,15 +592,15 @@ export const QuickCockpitExecutionCard: React.FC = () => {
         {/* BUY Button */}
         <button
           onClick={() => handleInitiateOrder('BUY')}
-          disabled={!assetProfile.tradeExecutable}
+          disabled={isExecutionLocked || !assetProfile.tradeExecutable}
           className={`p-3 rounded-xl font-black text-xs transition-all flex flex-col items-center justify-center space-y-0.5 cursor-pointer border ${
-            !assetProfile.tradeExecutable
+            isExecutionLocked || !assetProfile.tradeExecutable
               ? 'bg-gray-800/40 text-gray-500 border-white/5 cursor-not-allowed opacity-50'
               : 'bg-gradient-to-b from-emerald-600 to-emerald-700 hover:from-emerald-500 hover:to-emerald-600 text-white border-emerald-400/50 shadow-[0_0_15px_rgba(16,185,129,0.3)] hover:shadow-[0_0_22px_rgba(16,185,129,0.5)] active:scale-[0.98]'
           }`}
         >
           <div className="flex items-center space-x-1.5 text-sm sm:text-base">
-            <span>▲</span>
+            <span>{isExecutionLocked ? '🔒' : '▲'}</span>
             <span>BUY @ {currentAsk > 0 ? currentAsk.toFixed(precision) : '--'}</span>
           </div>
           <span className="text-[9.5px] font-normal text-emerald-200/90 font-mono">
@@ -599,7 +609,11 @@ export const QuickCockpitExecutionCard: React.FC = () => {
         </button>
       </div>
 
-      {!assetProfile.tradeExecutable && (
+      {isExecutionLocked ? (
+        <div className="text-center text-[10px] text-amber-300 font-mono bg-amber-950/40 border border-amber-500/30 rounded-lg py-1 px-2">
+          🔒 READ ONLY — ORDER EXECUTION BLOCKED (Planning only)
+        </div>
+      ) : !assetProfile.tradeExecutable && (
         <div className="text-center text-[10px] text-amber-400 font-sans bg-amber-950/40 border border-amber-500/20 rounded-lg py-1 px-2">
           ⚠ Market session closed for {activeSymbol} — Execution locked until open.
         </div>
@@ -727,18 +741,33 @@ export const QuickCockpitExecutionCard: React.FC = () => {
               </button>
 
               {!executionResult?.success && (
+                <label className="flex items-center space-x-2 text-[10px] text-gray-300 cursor-pointer mr-auto">
+                  <input
+                    type="checkbox"
+                    checked={humanConfirmed}
+                    onChange={(e) => setHumanConfirmed(e.target.checked)}
+                    disabled={isExecutionLocked || isDispatching}
+                    className="rounded border-white/20 bg-black/60"
+                  />
+                  <span>I explicitly confirm this order request</span>
+                </label>
+              )}
+
+              {!executionResult?.success && (
                 <button
                   onClick={handleConfirmDispatch}
-                  disabled={isDispatching}
+                  disabled={isExecutionLocked || !humanConfirmed || isDispatching}
                   className={`px-5 py-2 rounded-xl text-xs font-black tracking-wider transition-all flex items-center space-x-2 cursor-pointer shadow-lg ${
-                    isDispatching
+                    isExecutionLocked || !humanConfirmed || isDispatching
                       ? 'bg-emerald-800 text-emerald-300 opacity-60 cursor-not-allowed'
                       : pendingOrder.direction === 'BUY'
                       ? 'bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white shadow-[0_0_20px_rgba(16,185,129,0.4)]'
                       : 'bg-gradient-to-r from-rose-600 to-red-500 hover:from-rose-500 hover:to-red-400 text-white shadow-[0_0_20px_rgba(244,63,94,0.4)]'
                   }`}
                 >
-                  {isDispatching ? (
+                  {isExecutionLocked ? (
+                    <span>READ ONLY — ORDER EXECUTION BLOCKED</span>
+                  ) : isDispatching ? (
                     <>
                       <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                       <span>DISPATCHING TO MT5...</span>

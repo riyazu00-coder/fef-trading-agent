@@ -198,11 +198,11 @@ export const MasterTopNav: React.FC = () => {
 
   return (
     <>
-      <header className="ghost-glass-panel rounded-2xl px-2.5 sm:px-3.5 py-1.5 flex items-center justify-between gap-1.5 sm:gap-2.5 text-xs relative z-30 min-h-[52px] w-full">
+      <header className="ghost-glass-panel rounded-2xl px-2.5 sm:px-3.5 py-1.5 flex items-center justify-between gap-2 xl:gap-2.5 text-xs relative z-30 min-h-[52px] w-full overflow-hidden">
         {/* =========================================================================
             SECTION 1 (LEFT): BRAND LOCKUP + COMPACT SEARCH + MARKET STATUS
            ========================================================================= */}
-        <div className="flex items-center gap-1.5 md:gap-2 flex-shrink-0 min-w-0">
+        <div className="flex items-center gap-1.5 md:gap-2 flex-shrink min-w-0">
           <div className="flex items-center space-x-2 sm:space-x-2.5 select-none flex-shrink-0 group/brand py-0.5">
             {/* Circular FEF Logo (Compact, crisp, directly LEFT of typography) */}
             <Link
@@ -259,14 +259,14 @@ export const MasterTopNav: React.FC = () => {
           </div>
 
           {/* Ask FEF AI Search Field (Responsive flexible width, clean non-absolute flex row) */}
-          <form onSubmit={handleSearchSubmit} className="relative hidden md:flex items-center flex-shrink min-w-[95px]">
+          <form onSubmit={handleSearchSubmit} data-testid="topbar-search" className="relative hidden md:flex items-center flex-shrink min-w-[72px] w-20 xl:w-24 2xl:w-32">
             <input
               ref={searchInputRef}
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search..."
-              className="bg-black/50 border border-white/10 hover:border-cyan-500/30 focus:border-cyan-400/70 focus:shadow-[0_0_12px_rgba(34,211,238,0.2)] rounded-xl pl-5 pr-4 py-1 text-[10.5px] text-gray-200 placeholder-gray-500 w-20 sm:w-24 lg:w-28 xl:w-32 transition-all outline-none"
+              className="bg-black/50 border border-white/10 hover:border-cyan-500/30 focus:border-cyan-400/70 focus:shadow-[0_0_12px_rgba(34,211,238,0.2)] rounded-xl pl-5 pr-4 py-1 text-[10.5px] text-gray-200 placeholder-gray-500 w-full transition-all outline-none"
             />
             <svg className="w-3 h-3 text-gray-400 absolute left-1.5 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
@@ -297,7 +297,8 @@ export const MasterTopNav: React.FC = () => {
           {/* 0. Member & License State Pill */}
           <Link
             href="/member"
-            className={`inline-flex items-center space-x-1 px-1.5 xl:px-2.5 py-1 rounded-xl font-mono text-[9px] border whitespace-nowrap flex-shrink-0 cursor-pointer transition-all ${
+            data-testid="license-pill"
+            className={`inline-flex items-center space-x-1 px-1.5 2xl:px-2.5 py-1 rounded-xl font-mono text-[9px] border whitespace-nowrap flex-shrink-0 cursor-pointer transition-all ${
               isMaster
                 ? 'bg-amber-950/40 border-amber-500/50 hover:border-amber-400 text-amber-300 shadow-[0_0_10px_rgba(245,158,11,0.2)]'
                 : licenseState.valid
@@ -322,10 +323,10 @@ export const MasterTopNav: React.FC = () => {
                 ? 'MASTER: ACTIVE'
                 : (
                   <>
-                    <span className="hidden xl:inline">LICENSE: </span>
+                    <span className="hidden 2xl:inline">LICENSE: </span>
                     <span>{licenseState.valid ? (licenseState.isOfflineGrace ? 'ACTIVE (OFFLINE)' : 'ACTIVE') : (
                       <>
-                        <span className="xl:hidden">LIC: </span>REQUIRED
+                        <span className="2xl:hidden">LIC: </span>REQUIRED
                       </>
                     )}</span>
                   </>
@@ -336,7 +337,7 @@ export const MasterTopNav: React.FC = () => {
           {/* 0. SYSTEM INFRASTRUCTURE Indicator Button */}
           <button
             onClick={() => setIsInfrastructureOpen(true)}
-            className={`inline-flex items-center space-x-1 px-1.5 xl:px-2.5 py-1 rounded-xl font-mono text-[9px] border transition-all cursor-pointer whitespace-nowrap flex-shrink-0 ${
+            className={`inline-flex items-center space-x-1 px-1.5 2xl:px-2.5 py-1 rounded-xl font-mono text-[9px] border transition-all cursor-pointer whitespace-nowrap flex-shrink-0 ${
               infraSummary?.condition === 'HEALTHY'
                 ? 'bg-emerald-950/40 border-emerald-500/50 hover:border-emerald-400 text-emerald-300 hover:text-emerald-100 shadow-[0_0_10px_rgba(16,185,129,0.15)]'
                 : infraSummary?.condition === 'DEGRADED'
@@ -384,8 +385,12 @@ export const MasterTopNav: React.FC = () => {
           ) : (
             <Link
               href="/settings"
-              className="inline-flex items-center space-x-1 px-1.5 xl:px-2.5 py-1 rounded-xl bg-black/40 border border-white/10 hover:border-cyan-400/40 text-gray-400 hover:text-gray-200 font-mono text-[9px] transition-all cursor-pointer whitespace-nowrap flex-shrink-0"
-              title="MT5 Bridge Standby • Connect in Settings"
+              className="inline-flex items-center space-x-1 px-1.5 2xl:px-2.5 py-1 rounded-xl bg-black/40 border border-white/10 hover:border-cyan-400/40 text-gray-400 hover:text-gray-200 font-mono text-[9px] transition-all cursor-pointer whitespace-nowrap flex-shrink-0"
+              title={
+                telemetry.diagnosticReason
+                  ? `MT5 Standby (${telemetry.telemetryStatus || 'OFFLINE'} • ${telemetry.diagnosticReason}) • Read-Only Diagnostics`
+                  : 'MT5 Bridge Standby • Connect in Settings'
+              }
             >
               <span className="w-1.5 h-1.5 rounded-full bg-slate-500 flex-shrink-0" />
               <span className="font-bold tracking-wider">MT5 STANDBY</span>
@@ -432,24 +437,28 @@ export const MasterTopNav: React.FC = () => {
 
           {/* 3. Overall Data Readiness Badge */}
           <div
-            className="inline-flex items-center space-x-1 px-1.5 xl:px-2.5 py-1 rounded-xl font-mono text-[9px] bg-cyan-950/40 border border-cyan-500/40 text-cyan-300 whitespace-nowrap flex-shrink-0"
+            className="inline-flex items-center space-x-1 px-1.5 2xl:px-2.5 py-1 rounded-xl font-mono text-[9px] bg-cyan-950/40 border border-cyan-500/40 text-cyan-300 whitespace-nowrap flex-shrink-0"
             title="Cortex Data Readiness State"
           >
             <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 flex-shrink-0" />
             <span className="font-bold tracking-wider">DATA: {assetProfile.confluence?.dataReadiness || 'PARTIAL'}</span>
           </div>
 
-          {/* 4. Canonical Execution Badge (Simplified strictly to DEMO / REAL / STANDBY) */}
+          {/* 4. Canonical Execution Badge (Truthfully separates READ_ONLY lock from account tradeMode) */}
           {(() => {
             const reportedTradeMode = telemetry.account?.tradeMode;
             const isReal = reportedTradeMode === 'REAL';
             const isDemo = reportedTradeMode === 'DEMO';
+            const isReadOnlyLocked = telemetry.operatingMode === 'READ_ONLY' || telemetry.readOnlyLockActive === true;
 
             return (
               <div
-                className={`inline-flex items-center space-x-1 px-1.5 xl:px-2.5 py-1 rounded-xl font-mono text-[9px] whitespace-nowrap flex-shrink-0 border ${
+                data-testid="execution-pill"
+                className={`inline-flex items-center space-x-1 px-1.5 2xl:px-2.5 py-1 rounded-xl font-mono text-[9px] whitespace-nowrap flex-shrink-0 border ${
                   !isMt5Connected
                     ? 'bg-black/40 border-white/10 text-gray-400'
+                    : isReadOnlyLocked
+                    ? 'bg-amber-950/40 border-amber-500/50 text-amber-300 shadow-[0_0_10px_rgba(245,158,11,0.15)]'
                     : isReal
                     ? 'bg-rose-950/60 border-rose-500/60 text-rose-300 shadow-[0_0_10px_rgba(244,63,94,0.2)]'
                     : isDemo
@@ -459,6 +468,8 @@ export const MasterTopNav: React.FC = () => {
                 title={`Execution State: ${
                   !isMt5Connected
                     ? 'STANDBY (NO TERMINAL CONNECTED)'
+                    : isReadOnlyLocked
+                    ? `READ_ONLY — GLOBAL_READ_ONLY_LOCK ACTIVE (Account: ${reportedTradeMode || 'UNKNOWN'} • Order Execution Disabled)`
                     : isReal
                     ? 'REAL ACCOUNT EXECUTION (DOUBLE-CONFIRMATION GUARD)'
                     : isDemo
@@ -469,6 +480,8 @@ export const MasterTopNav: React.FC = () => {
                 <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
                   !isMt5Connected
                     ? 'bg-slate-500'
+                    : isReadOnlyLocked
+                    ? 'bg-amber-400'
                     : isReal
                     ? 'bg-rose-400 animate-pulse'
                     : isDemo
@@ -476,10 +489,14 @@ export const MasterTopNav: React.FC = () => {
                     : 'bg-amber-400'
                 }`} />
                 <span className="font-bold tracking-wider">
-                  <span className="hidden xl:inline">EXECUTION: </span>
-                  <span className="xl:hidden">EXEC: </span>
+                  <span className="hidden 2xl:inline">EXECUTION: </span>
+                  {(!isMt5Connected || !isReadOnlyLocked) && (
+                    <span className="2xl:hidden">EXEC: </span>
+                  )}
                   {!isMt5Connected
                     ? 'STANDBY'
+                    : isReadOnlyLocked
+                    ? 'READ ONLY'
                     : isReal
                     ? 'REAL'
                     : isDemo
@@ -510,7 +527,7 @@ export const MasterTopNav: React.FC = () => {
           {/* Member Portal Trigger (Desktop) */}
           <Link
             href="/member"
-            className="hidden sm:inline-flex items-center space-x-1 px-1.5 xl:px-2 py-1 rounded-xl bg-cyan-950/40 hover:bg-cyan-900/50 border border-cyan-500/30 hover:border-cyan-400 text-cyan-300 hover:text-white font-mono text-[9px] font-bold transition-all cursor-pointer shadow-[0_0_8px_rgba(34,211,238,0.15)] flex-shrink-0"
+            className="hidden sm:inline-flex items-center space-x-1 px-1.5 2xl:px-2 py-1 rounded-xl bg-cyan-950/40 hover:bg-cyan-900/50 border border-cyan-500/30 hover:border-cyan-400 text-cyan-300 hover:text-white font-mono text-[9px] font-bold transition-all cursor-pointer shadow-[0_0_8px_rgba(34,211,238,0.15)] flex-shrink-0"
             title="Member Portal • License Details & MT5 Setup"
           >
             <span>👤</span>
@@ -520,7 +537,7 @@ export const MasterTopNav: React.FC = () => {
           {/* How to Use / Onboarding Quick Help Trigger */}
           <Link
             href="/how-to-use"
-            className="hidden sm:inline-flex items-center space-x-1 px-1.5 xl:px-2 py-1 rounded-xl bg-cyan-950/40 hover:bg-cyan-900/50 border border-cyan-500/30 hover:border-cyan-400 text-cyan-300 hover:text-white font-mono text-[9px] font-bold transition-all cursor-pointer shadow-[0_0_8px_rgba(34,211,238,0.15)] flex-shrink-0"
+            className="hidden sm:inline-flex items-center space-x-1 px-1.5 2xl:px-2 py-1 rounded-xl bg-cyan-950/40 hover:bg-cyan-900/50 border border-cyan-500/30 hover:border-cyan-400 text-cyan-300 hover:text-white font-mono text-[9px] font-bold transition-all cursor-pointer shadow-[0_0_8px_rgba(34,211,238,0.15)] flex-shrink-0"
             title="How to Use FEF CORTEX • Onboarding Guide & System Philosophy"
           >
             <span className="text-cyan-400 font-extrabold text-[10px]">?</span>
@@ -530,7 +547,7 @@ export const MasterTopNav: React.FC = () => {
           {/* Official Contact & Support Desk Trigger */}
           <button
             onClick={() => setIsSupportOpen(true)}
-            className="hidden md:inline-flex items-center space-x-1 px-1.5 xl:px-2 py-1 rounded-xl bg-black/45 hover:bg-cyan-950/40 border border-white/10 hover:border-cyan-400/50 text-gray-300 hover:text-cyan-200 font-mono text-[9px] font-bold transition-all cursor-pointer shadow-sm flex-shrink-0"
+            className="hidden md:inline-flex items-center space-x-1 px-1.5 2xl:px-2 py-1 rounded-xl bg-black/45 hover:bg-cyan-950/40 border border-white/10 hover:border-cyan-400/50 text-gray-300 hover:text-cyan-200 font-mono text-[9px] font-bold transition-all cursor-pointer shadow-sm flex-shrink-0"
             title="Official FEF Contact Desk (WhatsApp, Telegram, Email, Website)"
           >
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />

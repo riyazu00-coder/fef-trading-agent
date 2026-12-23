@@ -139,7 +139,7 @@ function scheduleReconnect() {
 }
 
 // Load device identity & secure token provisioning
-const { resolveActiveBridgeToken } = require('./fef-device-identity');
+const { resolveActiveBridgeToken, RETIRED_UNIVERSAL_TOKEN } = require('./fef-device-identity');
 const { LocalTelemetryRepository } = require('./fef-local-telemetry-repository');
 
 // Storage mode: LOCAL (default), CLOUD, HYBRID
@@ -155,16 +155,36 @@ if (TELEMETRY_STORAGE_MODE === 'LOCAL' || TELEMETRY_STORAGE_MODE === 'HYBRID') {
   }
 }
 
-// 1. Local bridge configuration
+// 1. Local bridge configuration (fail-closed, read-only token resolution)
 const LOCAL_BRIDGE_URL = process.env.FEF_LOCAL_BRIDGE_URL || 'http://127.0.0.1:5556';
-const tokenResolution = resolveActiveBridgeToken();
-const LOCAL_BRIDGE_TOKEN = (tokenResolution.token || '').trim();
+
+function getLocalBridgeToken() {
+  const resolution = resolveActiveBridgeToken({ createIfMissing: false });
+  const token = typeof resolution?.token === 'string' ? resolution.token.trim() : '';
+  if (!token || token.length < 32 || token === RETIRED_UNIVERSAL_TOKEN) {
+    return null;
+  }
+  return token;
+}
 
 // Remote execution state & dispatchers (Hop 3: Connector -> Local Bridge)
 const processedRemoteCommands = new Set();
 
 function dispatchToLocalBridge(payload) {
   return new Promise((resolve) => {
+    const activeToken = getLocalBridgeToken();
+    if (!activeToken) {
+      return resolve({
+        success: false,
+        status: 'AUTH_FAILED',
+        error: {
+          code: 'BRIDGE_AUTH_NOT_CONFIGURED',
+          message: 'Local bridge authentication token is missing or invalid. Fail-closed.',
+        },
+        timestamp: Date.now(),
+      });
+    }
+
     const rawData = JSON.stringify(payload);
     const url = new URL('/api/command', LOCAL_BRIDGE_URL);
     const req = http.request(
@@ -174,8 +194,8 @@ function dispatchToLocalBridge(payload) {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(rawData),
-          Authorization: `Bearer ${LOCAL_BRIDGE_TOKEN}`,
-          'x-bridge-token': LOCAL_BRIDGE_TOKEN,
+          Authorization: `Bearer ${activeToken}`,
+          'x-bridge-token': activeToken,
         },
         timeout: 14000,
       },
@@ -260,134 +280,6 @@ async function handleIncomingRemoteCommand(command) {
     }));
   }
   return;
-
-  // 2. REAL Account Hard Lock (Physical Safety Guard)
-  if (command.accountMode === 'REAL' || command.tradeMode === 'REAL') {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'COMMAND_ACK',
-        requestId: reqId,
-        success: false,
-        status: 'REJECTED',
-        error: {
-          code: 'REAL_EXECUTION_BLOCKED',
-          message: 'REAL account trading strictly prohibited via remote transport. DEMO only.'
-        },
-        timestamp: Date.now(),
-      }));
-    }
-    return;
-  }
-
-  // 3. Human Approval Enforcement
-  if (command.humanApproved !== true && command.humanConfirmed !== true) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'COMMAND_ACK',
-        requestId: reqId,
-        success: false,
-        status: 'REJECTED',
-        error: {
-          code: 'HUMAN_APPROVAL_REQUIRED',
-          message: 'Explicit human approval is mandatory for remote execution.'
-        },
-        timestamp: Date.now(),
-      }));
-    }
-    return;
-  }
-
-  // 4. Command Freshness (TTL)
-  if (command.expiresAt && command.expiresAt <= Date.now()) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'COMMAND_ACK',
-        requestId: reqId,
-        success: false,
-        status: 'REJECTED',
-        error: {
-          code: 'COMMAND_EXPIRED',
-          message: 'Remote command expired before local bridge dispatch.'
-        },
-        timestamp: Date.now(),
-      }));
-    }
-    return;
-  }
-
-  // 5. Replay Protection / Idempotency
-  if (processedRemoteCommands.has(reqId)) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'COMMAND_ACK',
-        requestId: reqId,
-        success: false,
-        status: 'REJECTED',
-        error: {
-          code: 'DUPLICATE_COMMAND_ID',
-          message: `Remote command request ID '${reqId}' has already been processed.`
-        },
-        timestamp: Date.now(),
-      }));
-    }
-    return;
-  }
-  processedRemoteCommands.add(reqId);
-
-  // 6. Forward to Local HTTP Bridge (:5556)
-  const volume = Number(command.volume || 0.01);
-  const direction = String(command.direction || command.orderType || 'BUY').toUpperCase();
-  const symbol = String(command.symbol || command.brokerSymbol || 'XAUUSD').toUpperCase();
-  const sl = Number(command.sl || 0);
-  const tp1 = Number(command.tp1 || command.tp || 0);
-
-  const bridgePayload = {
-    command: 'PLACE_ORDER',
-    requestId: reqId,
-    allowOrderDispatch: true,
-    orderTransportEnabled: true,
-    params: {
-      requestId: reqId,
-      symbol,
-      brokerSymbol: command.brokerSymbol || symbol,
-      direction,
-      volume,
-      lots: volume,
-      price: Number(command.priceBasis || command.price || 0),
-      sl,
-      tp: tp1,
-      tp1,
-      humanApproved: true,
-      humanConfirmed: true,
-      tradeMode: 'DEMO',
-      comment: command.comment || 'FEF-Cockpit-Remote',
-      allowOrderDispatch: true,
-      orderTransportEnabled: true,
-    },
-  };
-
-  try {
-    const bridgeResult = await dispatchToLocalBridge(bridgePayload);
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'COMMAND_ACK',
-        requestId: reqId,
-        ...bridgeResult,
-        timestamp: Date.now(),
-      }));
-    }
-  } catch (err) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'COMMAND_ACK',
-        requestId: reqId,
-        success: false,
-        status: 'ERROR',
-        error: { code: 'BRIDGE_DISPATCH_EXCEPTION', message: err.message },
-        timestamp: Date.now(),
-      }));
-    }
-  }
 }
 
 // 2. Cloud telemetry ingress configuration
@@ -399,7 +291,7 @@ const CLOUD_INGRESS_URL = (
 
 const VERCEL_PROTECTION_BYPASS = (
   process.env.VERCEL_PROTECTION_BYPASS ||
-  '[REDACTED_BYPASS_TOKEN]'
+  ''
 ).trim();
 
 const DEVICE_ID = (process.env.FEF_TELEMETRY_DEVICE_ID || 'fef-mac-primary-01').trim();
@@ -420,8 +312,27 @@ function getQueueMetrics() {
 let lastCloudIntelligenceTime = 0;
 
 const POLL_INTERVAL_MS = 2000;
-let sequenceCounter = 0;
+const LOCAL_RETRY_MAX_MS = 10000;
+const localHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 4, keepAliveMsecs: 30000 });
 let pollTimer = null;
+let cloudTimer = null;
+let isConnectorStarted = false;
+let isLocalCycleRunning = false;
+let isCloudCycleRunning = false;
+let localConsecutiveFailures = 0;
+let lastLoggedConnectorState = null;
+
+function computeBackoffDelayMs(attempt, baseMs = 2000, maxMs = 15000, factor = 1.5) {
+  const safeAttempt = Math.max(0, Number(attempt) || 0);
+  if (safeAttempt === 0) return baseMs;
+  return Math.min(Math.round(baseMs * Math.pow(factor, Math.min(safeAttempt, 10))), maxMs);
+}
+
+function logConnectorEvent(event, meta = {}) {
+  console.log(`[CONNECTOR-EVENT] ${JSON.stringify({ ts: new Date().toISOString(), component: 'local-connector', event, ...meta })}`);
+}
+
+let sequenceCounter = 0;
 let candleTickCount = 0;
 let initialCandlesSynced = false;
 if (localRepo) {
@@ -471,14 +382,20 @@ function getCanonicalUniverse() {
  */
 function fetchLocalBridgeStatus() {
   return new Promise((resolve) => {
+    const activeToken = getLocalBridgeToken();
+    if (!activeToken) {
+      return resolve(null);
+    }
+
     const v1Url = new URL('/api/status', LOCAL_BRIDGE_URL);
     const req = http.request(
       v1Url,
       {
         method: 'GET',
+        agent: localHttpAgent,
         headers: {
-          Authorization: `Bearer ${LOCAL_BRIDGE_TOKEN}`,
-          'x-bridge-token': LOCAL_BRIDGE_TOKEN,
+          Authorization: `Bearer ${activeToken}`,
+          'x-bridge-token': activeToken,
         },
         timeout: 2000,
       },
@@ -513,6 +430,11 @@ function fetchLocalBridgeStatus() {
  */
 function fetchLocalBridgeCandles(symbol, timeframe) {
   return new Promise((resolve) => {
+    const activeToken = getLocalBridgeToken();
+    if (!activeToken) {
+      return resolve([]);
+    }
+
     const url = new URL(
       `/api/candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`,
       LOCAL_BRIDGE_URL
@@ -521,11 +443,12 @@ function fetchLocalBridgeCandles(symbol, timeframe) {
       url,
       {
         method: 'GET',
+        agent: localHttpAgent,
         headers: {
-          Authorization: `Bearer ${LOCAL_BRIDGE_TOKEN}`,
-          'x-bridge-token': LOCAL_BRIDGE_TOKEN,
+          Authorization: `Bearer ${activeToken}`,
+          'x-bridge-token': activeToken,
         },
-        timeout: 2500,
+        timeout: 1500,
       },
       (res) => {
         let data = '';
@@ -556,10 +479,27 @@ function fetchLocalBridgeCandles(symbol, timeframe) {
 /**
  * Sign and post telemetry payload outbound via HTTPS
  */
+function isAllowedCloudIngressUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === 'https:') return true;
+  if (parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+    return true;
+  }
+  return false;
+}
+
 function postTelemetryOutbound(envelope) {
   return new Promise((resolve, reject) => {
-    if (!TELEMETRY_SECRET) {
+    if (!TELEMETRY_SECRET || TELEMETRY_SECRET.length < 32) {
       return reject(new Error('LOCAL_TELEMETRY_SECRET_REQUIRED'));
+    }
+    if (!isAllowedCloudIngressUrl(CLOUD_INGRESS_URL)) {
+      return reject(new Error('INSECURE_CLOUD_INGRESS_URL_FORBIDDEN'));
     }
 
     const rawBody = JSON.stringify(envelope);
@@ -605,7 +545,7 @@ function postTelemetryOutbound(envelope) {
             }
             resolve({ success: true, statusCode: res.statusCode });
           } else {
-            console.warn(`[CONNECTOR] Cloud ingress returned HTTP ${res.statusCode} on ${envelope.type}: ${respData}`);
+            console.warn(`[CONNECTOR] Cloud ingress returned HTTP ${res.statusCode} on ${envelope.type}: ${String(respData || '').slice(0, 160)}`);
             // Enqueue failed telemetry snapshot into retry queue (bounded)
             if (envelope.type === 'QUOTE_SNAPSHOT' || envelope.type === 'HEARTBEAT') {
               if (telemetryRetryQueue.length >= MAX_QUEUE_DEPTH) telemetryRetryQueue.shift();
@@ -648,6 +588,19 @@ let lastCloudErrorNotice = null;
  * Runs at a fixed, invariant 2000ms cadence. NEVER delays or backs off due to cloud failures.
  */
 async function persistLocalTelemetryCycle() {
+  if (!getLocalBridgeToken()) {
+    if (localRepo) {
+      try {
+        localRepo.updateConnectorState(DEVICE_ID, 'DEGRADED', {
+          lastError: 'BRIDGE_AUTH_NOT_CONFIGURED',
+          storageMode: TELEMETRY_STORAGE_MODE,
+          consecutiveErrors: 1,
+        });
+      } catch {}
+    }
+    return { success: false, error: 'BRIDGE_AUTH_NOT_CONFIGURED' };
+  }
+
   const localStatus = await fetchLocalBridgeStatus();
   if (!localStatus) {
     if (localRepo) {
@@ -662,7 +615,14 @@ async function persistLocalTelemetryCycle() {
     return { success: false, error: 'LOCAL_BRIDGE_UNREACHABLE' };
   }
 
-  const isConnected = Boolean(localStatus.mt5Connected);
+  const bridgeReachable = Boolean(localStatus.bridgeReachable === true || localStatus.localBridge === 'ONLINE');
+  const eaHeartbeatFresh = typeof localStatus.eaHeartbeatFresh === 'boolean'
+    ? localStatus.eaHeartbeatFresh
+    : (typeof localStatus.heartbeatAgeMs === 'number' && localStatus.heartbeatAgeMs >= 0 && localStatus.heartbeatAgeMs <= 20000);
+  const terminalConnected = typeof localStatus.terminalConnected === 'boolean'
+    ? localStatus.terminalConnected
+    : Boolean(localStatus.terminal?.terminalConnected === true);
+  const isConnected = Boolean(bridgeReachable && eaHeartbeatFresh && terminalConnected && localStatus.mt5Connected === true);
   const nowIso = new Date().toISOString();
 
   // 1. Build HEARTBEAT payload
@@ -722,56 +682,46 @@ async function persistLocalTelemetryCycle() {
     }
   }
 
-  // 4. Timeframe-aware closed candle collection across all canonical assets
-  candleTickCount++;
-  const primarySyncSymbols = CANONICAL_SYMBOLS;
+  // 4. Timeframe-aware closed candle collection (skipped when MT5 is offline; bounded concurrency so heartbeat/quotes never stall)
   const candleSnapshots = [];
+  if (isConnected) {
+    candleTickCount++;
+    const shouldSyncFastTfs = candleTickCount === 1 || candleTickCount % 60 === 0 || (!initialCandlesSynced && candleTickCount % 5 === 0);
+    const shouldSyncSlowTfs = candleTickCount === 1 || candleTickCount % 180 === 0 || (!initialCandlesSynced && candleTickCount % 5 === 0);
+    const tfsToSync = [
+      ...(shouldSyncFastTfs ? ['M1', 'M5', 'M15', 'M30'] : []),
+      ...(shouldSyncSlowTfs ? ['H1', 'H4', 'D1'] : []),
+    ];
 
-  const shouldSyncFastTfs = candleTickCount === 1 || candleTickCount % 60 === 0 || (!initialCandlesSynced && candleTickCount % 5 === 0);
-  const shouldSyncSlowTfs = candleTickCount === 1 || candleTickCount % 180 === 0 || (!initialCandlesSynced && candleTickCount % 5 === 0);
-
-  // Fast timeframes (M1, M5, M15, M30) on start (tick 1) and every 60 ticks (~2 min)
-  if (shouldSyncFastTfs) {
-    for (const sym of primarySyncSymbols) {
-      for (const tf of ['M1', 'M5', 'M15', 'M30']) {
-        const rawBars = await fetchLocalBridgeCandles(sym, tf);
-        if (rawBars && rawBars.length >= 10) {
-          const validBars = rawBars
-            .filter((b) => b && b.open > 0 && b.high >= b.low && b.close > 0)
-            .slice(-50); // Bounded 50 closed bars
-          if (validBars.length >= 10) {
-            candleSnapshots.push({
-              canonicalSymbol: sym,
-              brokerSymbol: sym,
-              timeframe: tf,
-              candles: validBars,
-              closed: true,
-              provider: 'MT5_BROKER_BRIDGE',
-            });
-          }
+    if (tfsToSync.length > 0) {
+      // Bounded batch fetch (4 parallel requests) instead of 175 sequential blocking awaits
+      const tasks = [];
+      for (const sym of CANONICAL_SYMBOLS) {
+        for (const tf of tfsToSync) {
+          tasks.push({ sym, tf });
         }
       }
-    }
-  }
-
-  // Higher timeframes (H1, H4, D1) on start (tick 1) and every 180 ticks (~6 min)
-  if (shouldSyncSlowTfs) {
-    for (const sym of primarySyncSymbols) {
-      for (const tf of ['H1', 'H4', 'D1']) {
-        const rawBars = await fetchLocalBridgeCandles(sym, tf);
-        if (rawBars && rawBars.length >= 10) {
-          const validBars = rawBars
-            .filter((b) => b && b.open > 0 && b.high >= b.low && b.close > 0)
-            .slice(-50);
-          if (validBars.length >= 10) {
-            candleSnapshots.push({
-              canonicalSymbol: sym,
-              brokerSymbol: sym,
-              timeframe: tf,
-              candles: validBars,
-              closed: true,
-              provider: 'MT5_BROKER_BRIDGE',
-            });
+      const batchSize = 4;
+      for (let i = 0; i < tasks.length; i += batchSize) {
+        const batch = tasks.slice(i, i + batchSize);
+        const results = await Promise.all(
+          batch.map(async ({ sym, tf }) => ({ sym, tf, rawBars: await fetchLocalBridgeCandles(sym, tf) }))
+        );
+        for (const { sym, tf, rawBars } of results) {
+          if (rawBars && rawBars.length >= 10) {
+            const validBars = rawBars
+              .filter((b) => b && b.open > 0 && b.high >= b.low && b.close > 0)
+              .slice(-50);
+            if (validBars.length >= 10) {
+              candleSnapshots.push({
+                canonicalSymbol: sym,
+                brokerSymbol: sym,
+                timeframe: tf,
+                candles: validBars,
+                closed: true,
+                provider: 'MT5_BROKER_BRIDGE',
+              });
+            }
           }
         }
       }
@@ -852,7 +802,7 @@ async function persistLocalTelemetryCycle() {
           tradeMode: localStatus.account?.tradeMode || 'DEMO',
           operatingMode: 'READ_ONLY',
           terminalConnected: isConnected,
-          bridgeConnected: true,
+          bridgeConnected: bridgeReachable,
           heartbeatAgeMs: rawHeartbeatAge,
           balance: typeof localStatus.account?.balance === 'number' ? localStatus.account.balance : undefined,
           equity: typeof localStatus.account?.equity === 'number' ? localStatus.account.equity : undefined,
@@ -868,7 +818,7 @@ async function persistLocalTelemetryCycle() {
             freeMargin: Number(localStatus.account.freeMargin || 0),
             margin: Number(localStatus.account.margin || 0),
             tradeMode: localStatus.account.tradeMode || 'DEMO',
-            operatingMode: 'DEMO_EXECUTION',
+            operatingMode: 'READ_ONLY',
           } : undefined,
           quotes: localStatus.quotes || {},
           symbolSpecs: localStatus.symbolSpecs || {},
@@ -1114,12 +1064,18 @@ async function pollAndPushTelemetry() {
 }
 
 function start() {
+  if (isConnectorStarted) {
+    logConnectorEvent('DUPLICATE_START_IGNORED');
+    return;
+  }
+  isConnectorStarted = true;
   connectToRelay();
 
   console.log('================================================================');
   console.log('FEF TRADING SOLUTIONS: LOCAL OUTBOUND MT5 TELEMETRY CONNECTOR');
   console.log('================================================================');
   console.log(`- Local MT5 Bridge:     ${LOCAL_BRIDGE_URL}`);
+  console.log(`- Local Bridge Auth:    ${getLocalBridgeToken() ? 'CONFIGURED' : 'NOT_CONFIGURED (FAIL-CLOSED)'}`);
   console.log(`- Storage Mode:         ${TELEMETRY_STORAGE_MODE}`);
   console.log(`- Remote Relay URL:     ${RELAY_URL}`);
   console.log(`- Remote Relay Auth:    ${REMOTE_DEVICE_SECRET ? 'CONFIGURED' : 'NOT_CONFIGURED (FAIL-CLOSED)'}`);
@@ -1136,44 +1092,75 @@ function start() {
   console.log('- Mode:                 READ-ONLY TELEMETRY (Zero Execution Transport)');
   console.log('================================================================\n');
 
-  if (TELEMETRY_STORAGE_MODE !== 'LOCAL' && !TELEMETRY_SECRET) {
-    console.error('❌ FATAL: FEF_TELEMETRY_DEVICE_SECRET is missing from local environment.');
-    console.error('Please configure FEF_TELEMETRY_DEVICE_SECRET in .env.local to enable cloud telemetry push.');
+  if (TELEMETRY_STORAGE_MODE !== 'LOCAL' && (!TELEMETRY_SECRET || TELEMETRY_SECRET.length < 32)) {
+    console.error('❌ FATAL: FEF_TELEMETRY_DEVICE_SECRET is missing or shorter than 32 characters.');
+    console.error('Please configure a strong FEF_TELEMETRY_DEVICE_SECRET in .env.local to enable cloud telemetry push.');
+    isConnectorStarted = false;
+    return;
+  }
+  if (TELEMETRY_STORAGE_MODE !== 'LOCAL' && !isAllowedCloudIngressUrl(CLOUD_INGRESS_URL)) {
+    console.error('❌ FATAL: FEF_CLOUD_TELEMETRY_URL must use HTTPS for non-loopback targets.');
+    isConnectorStarted = false;
     return;
   }
 
-  // 1. Independent Local Persistence Pump (Fixed 2s interval)
+  // 1. Independent Local Persistence Pump (2s healthy cadence; bounded exponential backoff on bridge failure; single-flight)
   async function scheduleLocalCycle() {
+    if (isLocalCycleRunning) return;
+    isLocalCycleRunning = true;
+    let nextDelayMs = POLL_INTERVAL_MS;
     try {
-      await persistLocalTelemetryCycle();
+      const res = await persistLocalTelemetryCycle();
+      if (res && res.success) {
+        if (localConsecutiveFailures > 0 || lastLoggedConnectorState !== 'ONLINE') {
+          logConnectorEvent('BRIDGE_CONNECTED', { recoveredAfterFailures: localConsecutiveFailures, rowsPersisted: res.rowsPersisted ?? 0 });
+        }
+        localConsecutiveFailures = 0;
+        lastLoggedConnectorState = 'ONLINE';
+      } else {
+        localConsecutiveFailures++;
+        nextDelayMs = computeBackoffDelayMs(localConsecutiveFailures, POLL_INTERVAL_MS, LOCAL_RETRY_MAX_MS);
+        if (lastLoggedConnectorState !== 'DEGRADED' || localConsecutiveFailures % 5 === 0) {
+          logConnectorEvent('RECONNECT_BACKOFF', { reason: res?.error || 'UNKNOWN', attempt: localConsecutiveFailures, nextDelayMs });
+        }
+        lastLoggedConnectorState = 'DEGRADED';
+      }
     } catch (err) {
-      console.error('[CONNECTOR LOCAL PERSISTENCE ERROR]:', err?.message);
+      localConsecutiveFailures++;
+      nextDelayMs = computeBackoffDelayMs(localConsecutiveFailures, POLL_INTERVAL_MS, LOCAL_RETRY_MAX_MS);
+      logConnectorEvent('LOCAL_CYCLE_ERROR', { message: err?.message, attempt: localConsecutiveFailures, nextDelayMs });
+      lastLoggedConnectorState = 'DEGRADED';
     } finally {
-      pollTimer = setTimeout(scheduleLocalCycle, POLL_INTERVAL_MS);
+      isLocalCycleRunning = false;
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = setTimeout(scheduleLocalCycle, nextDelayMs);
     }
   }
 
-  // 2. Independent Cloud Sync Worker (Exponential backoff on failure)
+  // 2. Independent Cloud Sync Worker (Bounded exponential backoff on failure; single-flight)
   let cloudConsecutiveErrors = 0;
   async function scheduleCloudCycle() {
-    if (TELEMETRY_STORAGE_MODE === 'LOCAL' || !TELEMETRY_SECRET) {
+    if (TELEMETRY_STORAGE_MODE === 'LOCAL' || !TELEMETRY_SECRET || isCloudCycleRunning) {
       return;
     }
 
+    isCloudCycleRunning = true;
     let delay = 4000;
     try {
       const res = await dispatchCloudTelemetryPush();
       if (res && res.success === false) {
         cloudConsecutiveErrors++;
-        delay = Math.min(5000 * Math.pow(1.5, Math.min(cloudConsecutiveErrors - 1, 4)), 30000);
+        delay = computeBackoffDelayMs(cloudConsecutiveErrors - 1, 5000, 30000);
       } else {
         cloudConsecutiveErrors = 0;
       }
-    } catch (err) {
+    } catch {
       cloudConsecutiveErrors++;
-      delay = Math.min(5000 * Math.pow(1.5, Math.min(cloudConsecutiveErrors - 1, 4)), 30000);
+      delay = computeBackoffDelayMs(cloudConsecutiveErrors - 1, 5000, 30000);
     } finally {
-      setTimeout(scheduleCloudCycle, delay);
+      isCloudCycleRunning = false;
+      if (cloudTimer) clearTimeout(cloudTimer);
+      cloudTimer = setTimeout(scheduleCloudCycle, delay);
     }
   }
 
@@ -1181,17 +1168,31 @@ function start() {
   scheduleCloudCycle();
 }
 
+function stop() {
+  isConnectorStarted = false;
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  if (cloudTimer) { clearTimeout(cloudTimer); cloudTimer = null; }
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (ws) { try { ws.close(); } catch {} ws = null; }
+  logConnectorEvent('CONNECTOR_STOPPED');
+}
+
 if (require.main === module) {
   start();
 }
 
 module.exports = {
+  getLocalBridgeToken,
+  dispatchToLocalBridge,
   fetchLocalBridgeStatus,
   fetchLocalBridgeCandles,
   postTelemetryOutbound,
   persistLocalTelemetryCycle,
   dispatchCloudTelemetryPush,
   pollAndPushTelemetry,
+  computeBackoffDelayMs,
+  start,
+  stop,
   getCanonicalUniverse,
   CANONICAL_SYMBOLS,
   buildLocalIntelligenceSummary,

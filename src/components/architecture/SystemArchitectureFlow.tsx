@@ -60,7 +60,7 @@ export const SystemArchitectureFlow: React.FC = () => {
             XAUUSD AI INTELLIGENCE ENGINE
           </h2>
           <div className="text-[10px] sm:text-xs font-mono text-cyan-300 font-semibold tracking-widest mt-0.5">
-            COMPLETE SYSTEM ARCHITECTURE (15 STAGES LIVE)
+            COMPLETE SYSTEM ARCHITECTURE (15-STAGE BLUEPRINT • ILLUSTRATIVE METRICS)
           </div>
         </div>
 

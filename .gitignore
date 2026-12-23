@@ -51,7 +51,7 @@ credentials*
 
 # Local Agent Workspace & Scratch Artifacts
 artifacts_visual/
-storage/
+/storage/
 .superpowers/
 docs/superpowers/
 reference/

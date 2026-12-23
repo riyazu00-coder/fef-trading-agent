@@ -406,7 +406,7 @@ export const ActiveAssetProvider: React.FC<{ children: React.ReactNode }> = ({ c
         }
 
         // Only fall back to remote relay if not served by cloud persistent telemetry transport
-        const isCloudTransport = mt5Data?.transport === 'CLOUD_PERSISTENT_TELEMETRY';
+        const isCloudTransport = mt5Data?.transport === 'CLOUD_PERSISTENT_TELEMETRY' || mt5Data?.transport === 'OUTBOUND_TELEMETRY_INGRESS';
         if (!mt5Online && !isCloudTransport) {
           try {
             const remoteRes = await fetch('/api/remote-mt5/telemetry', {

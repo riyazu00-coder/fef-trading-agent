@@ -273,16 +273,16 @@ export const FullSmartPositionCalculator: React.FC<FullSmartPositionCalculatorPr
   const isRealAccount = accountTradeMode === 'REAL';
   const isUnknownAccount = accountTradeMode === 'UNKNOWN';
 
-  // Pure authorization check (Do NOT conflate with MT5 connectivity!)
+  // Pure authorization check (NO demo-account bypass; NEVER conflate with MT5 connectivity!)
+  const isExecutionLocked = telemetry.operatingMode === 'READ_ONLY' || telemetry.readOnlyLockActive;
   const isExecutionAuthorized = Boolean(
-    isDemoAccount ||
-    isMaster ||
-    (isAuthenticated && memberLicense?.status === 'ACTIVE' && isDeviceAuthorized) ||
-    licenseState.valid
+    !isExecutionLocked &&
+    (isMaster || (isAuthenticated && memberLicense?.status === 'ACTIVE' && isDeviceAuthorized && licenseState.valid))
   );
 
-  // Canonical execution transport readiness
+  // Canonical execution transport readiness (MUST be false in READ_ONLY)
   const isExecutionTransportReady = Boolean(
+    !isExecutionLocked &&
     isMt5Connected &&
     (telemetry.localBridgeOnline || (telemetry as any).isRemote || telemetry.transport === 'REMOTE_RELAY' || telemetry.transport === 'CLOUD_PERSISTENT_TELEMETRY') &&
     telemetry.state !== 'MT5_OFFLINE'
@@ -1185,6 +1185,8 @@ export const FullSmartPositionCalculator: React.FC<FullSmartPositionCalculatorPr
         <button
           onClick={handleOpenConfirmModal}
           disabled={
+            isExecutionLocked ||
+            !isExecutionAuthorized ||
             !isExecutionTransportReady ||
             !calcResult.isValid ||
             calcResult.safeLotSize <= 0 ||
@@ -1195,6 +1197,8 @@ export const FullSmartPositionCalculator: React.FC<FullSmartPositionCalculatorPr
             Boolean(calcResult.brokerLotValidationError)
           }
           className={`px-3 py-2 rounded-xl font-black transition-all text-[11px] flex items-center justify-center space-x-1.5 shadow-[0_0_15px_rgba(16,185,129,0.3)] ${
+            isExecutionLocked ||
+            !isExecutionAuthorized ||
             !isExecutionTransportReady ||
             !calcResult.isValid ||
             calcResult.safeLotSize <= 0 ||
@@ -1207,21 +1211,31 @@ export const FullSmartPositionCalculator: React.FC<FullSmartPositionCalculatorPr
               : 'bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-500 hover:from-emerald-500 hover:to-teal-400 text-white cursor-pointer shadow-[0_0_20px_rgba(16,185,129,0.4)]'
           }`}
           title={
-            !isExecutionTransportReady
-              ? 'MT5 terminal or bridge is offline — execution transport unavailable'
-              : !spec || !spec.isVerified
-              ? `Broker specifications unavailable for ${symbol} — position sizing locked`
-              : calcResult.brokerLotValidationError
-              ? `Invalid lot size: ${calcResult.brokerLotValidationError}`
-              : calcResult.isRiskLimitExceeded
-              ? `Risk limit exceeded: ${calcResult.accountImpactPct.toFixed(2)}% > ${calcResult.allowedRiskPct.toFixed(2)}% allowed`
-              : !calcResult.isValid || calcResult.safeLotSize <= 0 || stopLoss <= 0
-              ? 'Position calculation unavailable — specify valid entry and stop loss'
-              : 'Open One-Click Safety Confirmation Guard to dispatch to MT5'
+            isExecutionLocked
+              ? 'READ ONLY — ORDER EXECUTION BLOCKED (Planning calculator only)'
+              : !isExecutionAuthorized
+                ? 'Member login and active license required'
+                : !isExecutionTransportReady
+                  ? 'MT5 terminal or bridge is offline — execution transport unavailable'
+                  : !spec || !spec.isVerified
+                    ? `Broker specifications unavailable for ${symbol} — position sizing locked`
+                    : calcResult.brokerLotValidationError
+                      ? `Invalid lot size: ${calcResult.brokerLotValidationError}`
+                      : calcResult.isRiskLimitExceeded
+                        ? `Risk limit exceeded: ${calcResult.accountImpactPct.toFixed(2)}% > ${calcResult.allowedRiskPct.toFixed(2)}% allowed`
+                        : !calcResult.isValid || calcResult.safeLotSize <= 0 || stopLoss <= 0
+                          ? 'Position calculation unavailable — specify valid entry and stop loss'
+                          : 'Open One-Click Safety Confirmation Guard'
           }
         >
-          <span>⚡</span>
-          <span>{isExecutionTransportReady ? 'DIRECT MT5 EXECUTE \u2192' : 'MT5 BRIDGE OFFLINE'}</span>
+          <span>{isExecutionLocked ? '🔒' : '⚡'}</span>
+          <span>
+            {isExecutionLocked
+              ? 'READ ONLY — ORDER EXECUTION BLOCKED'
+              : isExecutionTransportReady
+                ? 'DIRECT MT5 EXECUTE \u2192'
+                : 'MT5 BRIDGE OFFLINE'}
+          </span>
         </button>
       </div>
 

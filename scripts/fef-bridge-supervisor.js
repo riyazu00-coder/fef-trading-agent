@@ -5,7 +5,7 @@
  * Phase 2D.3: Automated Local MT5 Bridge & Connector Agent Supervisor
  */
 
-const { spawn } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
 const http = require("http");
 const https = require("https");
 const path = require("path");
@@ -14,6 +14,7 @@ const fs = require("fs");
 const ROOT_DIR = path.resolve(__dirname, "..");
 const RUNTIME_DIR = path.resolve(ROOT_DIR, ".bridge-runtime");
 const PID_FILE = path.resolve(RUNTIME_DIR, "supervisor.pid");
+const CONNECTOR_PID_FILE = path.resolve(RUNTIME_DIR, "connector.pid");
 const STATE_FILE = path.resolve(RUNTIME_DIR, "supervisor-state.json");
 const LOG_FILE = path.resolve(RUNTIME_DIR, "supervisor.log");
 
@@ -25,11 +26,19 @@ const { LocalTelemetryRepository } = require("./fef-local-telemetry-repository")
 const BRIDGE_PORT = 5556;
 const BRIDGE_HOST = "127.0.0.1";
 const LOCAL_BRIDGE_URL = "http://" + BRIDGE_HOST + ":" + BRIDGE_PORT;
+const LOCAL_CORTEX_URL = "http://127.0.0.1:3000";
 const SUPERVISOR_PORT = 5558;
+
+const ALLOWED_CORS_ORIGINS = new Set([
+  "http://127.0.0.1:3000",
+  "http://localhost:3000",
+]);
 
 const MAX_RAPID_CRASHES = 5;
 const CRASH_WINDOW_MS = 60000;
 const HEALTH_POLL_INTERVAL_MS = 2000;
+const BACKOFF_BASE_MS = 1000;
+const BACKOFF_MAX_MS = 30000;
 
 if (!fs.existsSync(RUNTIME_DIR)) {
   try { fs.mkdirSync(RUNTIME_DIR, { recursive: true }); } catch {}
@@ -46,11 +55,16 @@ const ALLOWED_ENV_KEYS = new Set([
   'FEF_REMOTE_KEY_ID',
   'FEF_REMOTE_DEVICE_SECRET',
   'FEF_TELEMETRY_STORAGE_MODE',
+  'FEF_SUPERVISOR_ENABLE_WORKER',
   'VERCEL_PROTECTION_BYPASS'
 ]);
 
-// Safe OS/Node runtime variables that are strictly non-credential
-const SAFE_SYSTEM_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'NODE_EXTRA_CA_CERTS'];
+// Safe OS/Node runtime variables that are strictly non-credential (includes critical Windows paths)
+const SAFE_SYSTEM_ENV_KEYS = [
+  'PATH', 'HOME', 'TMPDIR', 'LANG', 'NODE_EXTRA_CA_CERTS',
+  'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SYSTEMROOT', 'SystemDrive',
+  'TEMP', 'TMP', 'COMSPEC', 'ProgramFiles', 'ProgramData',
+];
 
 function loadAllowlistedEnv(envFilePath) {
   const targetPath = envFilePath || path.resolve(ROOT_DIR, '.env.local');
@@ -147,10 +161,35 @@ function buildWorkerChildEnv(sourceEnv = process.env) {
 
 const MAX_LOG_SIZE_BYTES = 5 * 1024 * 1024; // 5MB
 
+function redactSecrets(raw) {
+  if (raw === null || raw === undefined) return "";
+  return String(raw)
+    .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]")
+    .replace(/(token|secret|password|apikey|api_key|authorization|x-bridge-token)\s*[:=]\s*["']?[^"'\s,;]+["']?/gi, "$1=[REDACTED]")
+    .replace(/\b[0-9a-f]{48,}\b/gi, "[REDACTED_HEX]");
+}
+
+function computeBackoffMs(crashCount, baseMs = BACKOFF_BASE_MS, maxMs = BACKOFF_MAX_MS) {
+  const n = Math.max(1, Number(crashCount) || 1);
+  return Math.min(Math.round(baseMs * Math.pow(2, n - 1)), maxMs);
+}
+
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === "EPERM";
+  }
+}
+
 function log(level, message, meta) {
   const ts = new Date().toISOString();
-  const metaStr = meta ? " " + JSON.stringify(meta) : "";
-  const line = "[" + ts + "] [" + level + "] " + message + metaStr + "\n";
+  const safeMsg = redactSecrets(message);
+  const metaStr = meta ? " " + redactSecrets(JSON.stringify(meta)) : "";
+  const line = "[" + ts + "] [" + level + "] " + safeMsg + metaStr + "\n";
   try {
     if (fs.existsSync(LOG_FILE)) {
       const stats = fs.statSync(LOG_FILE);
@@ -176,11 +215,19 @@ class ConnectivitySupervisor {
     this.bridgeRestartHistory = [];
     this.connectorRestartHistory = [];
     this.workerRestartHistory = [];
+    this.bridgeRestartTimer = null;
+    this.connectorRestartTimer = null;
+    this.workerRestartTimer = null;
     this.isShuttingDown = false;
     this.pollInterval = null;
     this.persistState = options.persistState !== false;
     this.lastConnectorPush = null;
     this.lastConnectorSuccess = false;
+    this.bridgeAdopted = false;
+    this.connectorAdopted = false;
+    this.adoptedConnectorPid = null;
+    this.connectorStarting = false;
+    this.connectorStartLockAt = 0;
 
     this.localRepo = null;
     try {
@@ -193,6 +240,7 @@ class ConnectivitySupervisor {
       supervisor: "STARTING",
       localBridge: "OFFLINE",
       connectorAgent: "OFFLINE",
+      localCortexApi: "OFFLINE",
       surveillanceWorker: "OFFLINE",
       localDatabase: "INITIALIZING",
       storageMode: (process.env.FEF_TELEMETRY_STORAGE_MODE || "LOCAL").toUpperCase(),
@@ -202,6 +250,11 @@ class ConnectivitySupervisor {
       localCandlesCount: 0,
       remoteRelay: "OFFLINE",
       mt5Terminal: "DISCONNECTED",
+      eaConnected: false,
+      recoveryState: "IDLE",
+      statusFlags: [],
+      bridgePid: null,
+      connectorPid: null,
       broker: "UNKNOWN",
       server: "UNKNOWN",
       symbol: "XAUUSD",
@@ -242,6 +295,40 @@ class ConnectivitySupervisor {
       tester.on("error", () => resolve(false));
       tester.on("timeout", () => { tester.destroy(); resolve(false); });
     });
+  }
+
+  async queryLocalCortexApiHealth() {
+    return new Promise((resolve) => {
+      const req = http.get(LOCAL_CORTEX_URL + "/api/bridge/mt5", { timeout: 2000 }, (res) => {
+        let d = "";
+        res.on("data", c => d += c);
+        res.on("end", () => {
+          try {
+            resolve({ httpStatus: res.statusCode, body: JSON.parse(d) });
+          } catch {
+            resolve({ httpStatus: res.statusCode, body: null });
+          }
+        });
+      });
+      req.on("error", () => resolve(null));
+      req.on("timeout", () => { req.destroy(); resolve(null); });
+    });
+  }
+
+  computeTruthfulFlags() {
+    const flags = [];
+    if (this.healthState.mt5Terminal === "CONNECTED") flags.push("MT5_TERMINAL_CONNECTED");
+    if (this.healthState.eaConnected) flags.push("EA_CONNECTED");
+    if (this.healthState.localBridge === "ONLINE") flags.push("BRIDGE_ONLINE");
+    if (this.healthState.connectorAgent === "ONLINE") flags.push("CONNECTOR_ONLINE");
+    if (this.healthState.localCortexApi === "ONLINE") flags.push("LOCAL_CORTEX_ONLINE");
+    const quoteAge = this.healthState.brokerQuoteAgeMs;
+    if (this.healthState.localBridge === "ONLINE" && (quoteAge === null || quoteAge > 15000)) {
+      flags.push("TELEMETRY_STALE");
+    }
+    if (this.healthState.recoveryState === "RECOVERY_IN_PROGRESS") flags.push("RECOVERY_IN_PROGRESS");
+    if (this.healthState.recoveryState === "RECOVERY_FAILED") flags.push("RECOVERY_FAILED");
+    return flags;
   }
 
   async queryLocalBridgeHealth() {
@@ -286,7 +373,7 @@ class ConnectivitySupervisor {
   }
 
   startBridgeService() {
-    if (this.isShuttingDown) return;
+    if (this.isShuttingDown || this.bridgeProcess) return;
     log("INFO", "Starting MT5 HTTP Bridge Service...");
     const bridgeEnv = buildBridgeChildEnv(process.env, BRIDGE_PORT);
     const child = spawn(process.execPath, [BRIDGE_SCRIPT], {
@@ -295,10 +382,12 @@ class ConnectivitySupervisor {
       stdio: ["ignore", "pipe", "pipe"]
     });
     this.bridgeProcess = child;
+    this.healthState.bridgePid = child.pid || null;
+    this.bridgeAdopted = false;
 
     child.stdout.on("data", (d) => {
       const msg = d.toString().trim();
-      if (msg.includes("ONLINE") || msg.includes("ERROR")) {
+      if (msg.includes("ONLINE") || msg.includes("ERROR") || msg.includes("EA_CONNECTED") || msg.includes("EA_DISCONNECTED")) {
         log("DEBUG", "[BridgeStdout] " + msg);
       }
     });
@@ -309,22 +398,68 @@ class ConnectivitySupervisor {
 
     child.on("exit", (code, signal) => {
       this.bridgeProcess = null;
+      this.healthState.bridgePid = null;
       if (this.isShuttingDown) return;
       log("WARN", "MT5 HTTP Bridge exited with code " + code + " signal " + signal);
       const isLoop = this.recordCrash(this.bridgeRestartHistory);
       if (isLoop) {
         log("ERROR", "Bridge exceeded rapid crash threshold. Halting bridge restarts.");
         this.healthState.localBridge = "ERROR";
+        this.healthState.recoveryState = "RECOVERY_FAILED";
         return;
       }
-      const backoffMs = Math.min(1000 * Math.pow(1.5, this.bridgeRestartHistory.length), 10000);
-      log("INFO", "Restarting Bridge Service in " + backoffMs + "ms...");
-      setTimeout(() => this.startBridgeService(), backoffMs);
+      const backoffMs = computeBackoffMs(this.bridgeRestartHistory.length);
+      this.healthState.recoveryState = "RECOVERY_IN_PROGRESS";
+      log("INFO", "Restarting Bridge Service in " + backoffMs + "ms (attempt " + this.bridgeRestartHistory.length + "/" + MAX_RAPID_CRASHES + ")...");
+      if (this.bridgeRestartTimer) clearTimeout(this.bridgeRestartTimer);
+      this.bridgeRestartTimer = setTimeout(() => {
+        this.bridgeRestartTimer = null;
+        this.startBridgeService();
+      }, backoffMs);
     });
   }
 
+  verifyConnectorPidIdentity(pid) {
+    if (!pid || !isPidAlive(pid)) return false;
+    if (process.platform !== "win32") return true;
+    try {
+      const out = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" -ErrorAction SilentlyContinue).CommandLine`],
+        { encoding: "utf8", timeout: 3000 }
+      ).trim();
+      return Boolean(out && out.includes("fef-local-connector-agent.js"));
+    } catch {
+      return false;
+    }
+  }
+
+  findActiveConnectorPid() {
+    if (fs.existsSync(CONNECTOR_PID_FILE)) {
+      try {
+        const pid = parseInt(fs.readFileSync(CONNECTOR_PID_FILE, "utf8").trim(), 10);
+        if (pid && this.verifyConnectorPidIdentity(pid)) {
+          return pid;
+        }
+        try { fs.unlinkSync(CONNECTOR_PID_FILE); } catch {}
+      } catch {}
+    }
+    return null;
+  }
+
   startConnectorAgent() {
-    if (this.isShuttingDown) return;
+    if (this.isShuttingDown || this.connectorProcess) return;
+    if (this.connectorStarting && (Date.now() - this.connectorStartLockAt < 10000)) return;
+    const extPid = this.findActiveConnectorPid();
+    if (extPid) {
+      this.connectorAdopted = true;
+      this.adoptedConnectorPid = extPid;
+      this.healthState.connectorPid = extPid;
+      log("INFO", "Adopted verified active Connector Agent PID=" + extPid + " without duplicate spawn.");
+      return;
+    }
+    this.connectorStarting = true;
+    this.connectorStartLockAt = Date.now();
     log("INFO", "Starting FEF Local Connector Agent...");
     const connectorEnv = buildConnectorChildEnv(process.env, LOCAL_BRIDGE_URL);
     const child = spawn(process.execPath, [CONNECTOR_SCRIPT], {
@@ -333,6 +468,13 @@ class ConnectivitySupervisor {
       stdio: ["ignore", "pipe", "pipe"]
     });
     this.connectorProcess = child;
+    this.connectorStarting = false;
+    this.adoptedConnectorPid = null;
+    this.healthState.connectorPid = child.pid || null;
+    this.connectorAdopted = false;
+    if (child.pid) {
+      try { fs.writeFileSync(CONNECTOR_PID_FILE, String(child.pid)); } catch {}
+    }
 
     child.stdout.on("data", (d) => {
       const msg = d.toString().trim();
@@ -355,18 +497,33 @@ class ConnectivitySupervisor {
     });
 
     child.on("exit", (code, signal) => {
+      const exitedPid = child.pid;
       this.connectorProcess = null;
+      this.connectorStarting = false;
+      this.healthState.connectorPid = null;
+      try {
+        if (fs.existsSync(CONNECTOR_PID_FILE)) {
+          const recorded = parseInt(fs.readFileSync(CONNECTOR_PID_FILE, "utf8").trim(), 10);
+          if (!recorded || recorded === exitedPid) fs.unlinkSync(CONNECTOR_PID_FILE);
+        }
+      } catch {}
       if (this.isShuttingDown) return;
       log("WARN", "FEF Local Connector exited with code " + code + " signal " + signal);
       const isLoop = this.recordCrash(this.connectorRestartHistory);
       if (isLoop) {
         log("ERROR", "Connector exceeded rapid crash threshold. Halting connector restarts.");
         this.healthState.connectorAgent = "ERROR";
+        this.healthState.recoveryState = "RECOVERY_FAILED";
         return;
       }
-      const backoffMs = Math.min(1000 * Math.pow(1.5, this.connectorRestartHistory.length), 10000);
-      log("INFO", "Restarting Connector Agent in " + backoffMs + "ms...");
-      setTimeout(() => this.startConnectorAgent(), backoffMs);
+      const backoffMs = computeBackoffMs(this.connectorRestartHistory.length);
+      this.healthState.recoveryState = "RECOVERY_IN_PROGRESS";
+      log("INFO", "Restarting Connector Agent in " + backoffMs + "ms (attempt " + this.connectorRestartHistory.length + "/" + MAX_RAPID_CRASHES + ")...");
+      if (this.connectorRestartTimer) clearTimeout(this.connectorRestartTimer);
+      this.connectorRestartTimer = setTimeout(() => {
+        this.connectorRestartTimer = null;
+        this.startConnectorAgent();
+      }, backoffMs);
     });
   }
 
@@ -490,6 +647,33 @@ class ConnectivitySupervisor {
         this.healthState.connectorHeartbeatAgeMs < 15000)
       );
 
+      // Verify adopted external Connector PID liveness so stale DB can never suppress recovery forever
+      if (!this.connectorProcess && this.adoptedConnectorPid) {
+        if (!isPidAlive(this.adoptedConnectorPid)) {
+          log("WARN", "Adopted Connector Agent PID=" + this.adoptedConnectorPid + " is no longer running. Clearing stale adoption.");
+          this.adoptedConnectorPid = null;
+          this.connectorAdopted = false;
+          this.healthState.connectorPid = null;
+          try { if (fs.existsSync(CONNECTOR_PID_FILE)) fs.unlinkSync(CONNECTOR_PID_FILE); } catch {}
+        }
+      }
+
+      // Self-heal: if Bridge is ONLINE and no live/adopted Connector exists and DB is stale, spawn RC Connector
+      const hasLiveConnectorHandle = Boolean(this.connectorProcess || this.adoptedConnectorPid);
+      if (
+        this.healthState.localBridge === "ONLINE" &&
+        !hasLiveConnectorHandle &&
+        !this.connectorStarting &&
+        !this.connectorRestartTimer &&
+        !this.isShuttingDown &&
+        !isLocalDbFresh
+      ) {
+        if (this.connectorRestartHistory.length < MAX_RAPID_CRASHES) {
+          log("WARN", "Connector Agent missing/offline with stale local persistence. Starting RC Connector Agent...");
+          this.startConnectorAgent();
+        }
+      }
+
       const relayData = await this.queryRemoteRelayHealth();
       if (relayData && relayData.success) {
         this.healthState.remoteRelay = relayData.connected ? "ONLINE" : "DEGRADED";
@@ -497,11 +681,12 @@ class ConnectivitySupervisor {
         this.healthState.remoteRelayHeartbeatAgeMs = relayData.heartbeatAgeMs ?? null;
       } else {
         this.healthState.remoteRelay = "DEGRADED";
-        this.healthState.connectorAgent = isConnectorLive ? "ONLINE" : (this.connectorProcess ? "SYNCING" : "OFFLINE");
+        this.healthState.connectorAgent = isConnectorLive ? "ONLINE" : (hasLiveConnectorHandle ? "SYNCING" : "OFFLINE");
       }
 
       // Distinguish transport heartbeat freshness from individual asset tick freshness
       const isHeartbeatFresh = typeof this.healthState.bridgeHeartbeatAgeMs === "number" && this.healthState.bridgeHeartbeatAgeMs <= 20000;
+      this.healthState.eaConnected = Boolean(this.healthState.localBridge === "ONLINE" && isHeartbeatFresh);
       const isQuoteDisplayLive = typeof this.healthState.brokerQuoteAgeMs === "number" && this.healthState.brokerQuoteAgeMs <= 15000;
       const isQuoteDisplayEligible = typeof this.healthState.brokerQuoteAgeMs === "number" && this.healthState.brokerQuoteAgeMs <= 30000;
 
@@ -513,6 +698,23 @@ class ConnectivitySupervisor {
         this.healthState.feedStatus = "FALLBACK";
       }
 
+      const cortexRes = await this.queryLocalCortexApiHealth();
+      if (cortexRes && cortexRes.httpStatus === 200 && cortexRes.body && cortexRes.body.success) {
+        this.healthState.localCortexApi = "ONLINE";
+      } else {
+        this.healthState.localCortexApi = "OFFLINE";
+      }
+
+      if (
+        this.healthState.localBridge === "ONLINE" &&
+        this.healthState.recoveryState === "RECOVERY_IN_PROGRESS" &&
+        !this.bridgeRestartTimer &&
+        !this.connectorRestartTimer
+      ) {
+        this.healthState.recoveryState = "IDLE";
+      }
+
+      this.healthState.statusFlags = this.computeTruthfulFlags();
       this.healthState.surveillanceWorker = this.workerProcess ? "ONLINE" : "OFFLINE";
       this.healthState.supervisor = "ONLINE";
 
@@ -529,7 +731,11 @@ class ConnectivitySupervisor {
   startStatusServer() {
     this.httpServer = http.createServer((req, res) => {
       res.setHeader("Content-Type", "application/json");
-      res.setHeader("Access-Control-Allow-Origin", "*");
+      const reqOrigin = req.headers.origin;
+      if (typeof reqOrigin === "string" && ALLOWED_CORS_ORIGINS.has(reqOrigin)) {
+        res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+        res.setHeader("Vary", "Origin");
+      }
       const parsedUrl = new URL(req.url, "http://127.0.0.1:" + SUPERVISOR_PORT);
       const pathname = parsedUrl.pathname;
 
@@ -577,6 +783,16 @@ class ConnectivitySupervisor {
     log("INFO", "FEF MT5 CONNECTIVITY RUNTIME SUPERVISOR STARTING");
     log("INFO", "================================================");
 
+    if (fs.existsSync(PID_FILE)) {
+      try {
+        const existingPid = parseInt(fs.readFileSync(PID_FILE, "utf8").trim(), 10);
+        if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+          log("INFO", "Existing supervisor PID " + existingPid + " is already running. Refusing duplicate instance.");
+          return;
+        }
+      } catch {}
+    }
+
     try { fs.writeFileSync(PID_FILE, String(process.pid)); } catch {}
 
     this.startStatusServer();
@@ -596,6 +812,7 @@ class ConnectivitySupervisor {
 
     const bridgeAlreadyActive = await this.checkPortInUse(BRIDGE_PORT);
     if (bridgeAlreadyActive) {
+      this.bridgeAdopted = true;
       log("INFO", "Detected existing MT5 HTTP Bridge on port " + BRIDGE_PORT + ". Adopting service.");
     } else {
       this.startBridgeService();
@@ -612,8 +829,26 @@ class ConnectivitySupervisor {
       }
     }
 
-    this.startConnectorAgent();
-    this.startBackgroundWorker();
+    if (bridgeReady) {
+      // Never suppress Connector startup solely on fresh historical SQLite rows;
+      // only adopt when a real, verified Connector process PID is alive.
+      const existingConnectorPid = this.findActiveConnectorPid();
+      if (existingConnectorPid && process.env.FEF_SUPERVISOR_FORCE_CONNECTOR !== "1") {
+        this.connectorAdopted = true;
+        this.adoptedConnectorPid = existingConnectorPid;
+        this.healthState.connectorPid = existingConnectorPid;
+        log("INFO", "Adopted verified active Connector Agent PID=" + existingConnectorPid + " without duplicate spawn.");
+      } else {
+        this.startConnectorAgent();
+      }
+    } else {
+      this.healthState.recoveryState = "RECOVERY_IN_PROGRESS";
+      log("WARN", "Bridge not yet confirmed READY; deferring Connector Agent start until health check succeeds.");
+    }
+
+    if (process.env.FEF_SUPERVISOR_ENABLE_WORKER === "1") {
+      this.startBackgroundWorker();
+    }
 
     this.pollInterval = setInterval(() => this.runHealthCycle(), HEALTH_POLL_INTERVAL_MS);
     await this.runHealthCycle();
@@ -630,6 +865,9 @@ class ConnectivitySupervisor {
       clearInterval(this.pollInterval);
       this.pollInterval = null;
     }
+    if (this.bridgeRestartTimer) { clearTimeout(this.bridgeRestartTimer); this.bridgeRestartTimer = null; }
+    if (this.connectorRestartTimer) { clearTimeout(this.connectorRestartTimer); this.connectorRestartTimer = null; }
+    if (this.workerRestartTimer) { clearTimeout(this.workerRestartTimer); this.workerRestartTimer = null; }
 
     if (this.httpServer) {
       try { this.httpServer.close(); } catch {}
@@ -668,6 +906,7 @@ if (require.main === module) {
   const supervisor = new ConnectivitySupervisor();
   process.on("SIGTERM", () => supervisor.shutdown());
   process.on("SIGINT", () => supervisor.shutdown());
+  process.on("SIGBREAK", () => supervisor.shutdown());
   supervisor.start().catch((err) => {
     log("ERROR", "Fatal supervisor startup error: " + err.message);
     process.exit(1);
@@ -684,5 +923,8 @@ module.exports = {
   ALLOWED_ENV_KEYS,
   SAFE_SYSTEM_ENV_KEYS,
   buildBridgeChildEnv,
-  buildConnectorChildEnv
+  buildConnectorChildEnv,
+  redactSecrets,
+  computeBackoffMs,
+  isPidAlive,
 };

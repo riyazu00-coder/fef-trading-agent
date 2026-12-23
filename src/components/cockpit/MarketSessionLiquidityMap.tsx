@@ -291,13 +291,13 @@ export const MarketSessionLiquidityMap: React.FC = () => {
         <div>
           <div className="text-[8.5px] font-sans text-[#94A3B8] uppercase tracking-wider">CURRENT SESSION</div>
           <div className="flex items-center space-x-2 mt-0.5">
-            <span suppressHydrationWarning className={`text-[11px] font-bold font-sans px-2 py-0.5 rounded-md border ${sessionInfo.activeBadge}`}>
-              {sessionInfo.currentSession}
+            <span suppressHydrationWarning className={`text-[11px] font-bold font-sans px-2 py-0.5 rounded-md border ${mounted ? sessionInfo.activeBadge : 'bg-gray-800/40 text-gray-300 border-white/10'}`}>
+              {mounted ? sessionInfo.currentSession : 'SYNCING SESSION...'}
             </span>
           </div>
-          {assetProfile?.sessionState && !assetProfile.tradeExecutable && (
+          {mounted && assetProfile?.sessionState && !assetProfile.tradeExecutable && (
             <div suppressHydrationWarning className="text-[8px] text-amber-400 font-mono mt-1">
-              Market Closed &bull; {mounted && assetProfile.sessionState.nextOpenCountdown ? `Opens in ${assetProfile.sessionState.nextOpenCountdown}` : 'Opens: Scheduled'}
+              Market Closed &bull; {assetProfile.sessionState.nextOpenCountdown ? `Opens in ${assetProfile.sessionState.nextOpenCountdown}` : 'Opens: Scheduled'}
             </div>
           )}
         </div>
@@ -308,7 +308,7 @@ export const MarketSessionLiquidityMap: React.FC = () => {
             {mounted ? sessionInfo.timeRemaining : '--:--:--'}
           </div>
           <div suppressHydrationWarning className="text-[7.5px] text-gray-400 truncate max-w-[130px]">
-            Next: {sessionInfo.nextSession}
+            Next: {mounted ? sessionInfo.nextSession : '--'}
           </div>
         </div>
       </div>
@@ -350,7 +350,7 @@ export const MarketSessionLiquidityMap: React.FC = () => {
 
             <div className="flex items-center space-x-2 flex-shrink-0">
               <span className="font-bold text-white">
-                {lvl.price !== null ? `$${lvl.price.toLocaleString()}` : <span className="text-gray-500 font-mono text-[8px]">LEVEL UNAVAILABLE</span>}
+                {lvl.price !== null ? `$${lvl.price.toLocaleString('en-US')}` : <span className="text-gray-500 font-mono text-[8px]">LEVEL UNAVAILABLE</span>}
               </span>
               <span className={`text-[8px] font-bold px-1.5 py-0.2 rounded border ${lvl.statusColor}`}>
                 {lvl.status}

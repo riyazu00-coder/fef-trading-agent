@@ -109,8 +109,8 @@ async function runTruthfulnessTests() {
   // SECTION 1: Execution Safety Invariants
   // ---------------------------------------------------------------------------
   console.log('--- SECTION 1: Execution Safety Invariants ---');
-  assert(CANONICAL_EXECUTION_MODE === 'ARMED_WITH_CONFIRMATION', 'CANONICAL_EXECUTION_MODE is ARMED_WITH_CONFIRMATION');
-  assert(MT5_ORDER_TRANSPORT_ENABLED === true, 'MT5_ORDER_TRANSPORT_ENABLED is true');
+  assert(CANONICAL_EXECUTION_MODE === 'READ_ONLY', 'CANONICAL_EXECUTION_MODE is READ_ONLY');
+  assert(MT5_ORDER_TRANSPORT_ENABLED === false, 'MT5_ORDER_TRANSPORT_ENABLED is false');
 
   // ---------------------------------------------------------------------------
   // SECTION 2: Canonical Asset Metadata (26 instruments)

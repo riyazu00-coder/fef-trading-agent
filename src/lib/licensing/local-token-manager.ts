@@ -4,27 +4,30 @@ import crypto from 'crypto';
 import { execSync } from 'child_process';
 import os from 'os';
 import { ActivationTokenPayload, LICENSE_CONFIG } from './license-types';
+import { requireStrongSecret, resolveStrongSecret, timingSafeStringEqual } from '../security/env-secrets';
 
-const TOKEN_SIGNING_SECRET = process.env.FEF_TOKEN_SECRET || 'FEF_CORTEX_LOCAL_ACTIVATION_TOKEN_SECRET_V1';
 const FALLBACK_STORAGE_FILE = path.resolve(os.homedir(), '.fef-cortex-activation.json');
 
 /**
- * Sign token payload with HMAC-SHA256
+ * Sign token payload with HMAC-SHA256 (fail-closed: requires FEF_TOKEN_SECRET)
  */
 export function signTokenPayload(payload: Omit<ActivationTokenPayload, 'signature'>): ActivationTokenPayload {
+  const tokenSecret = requireStrongSecret('FEF_TOKEN_SECRET', { minLength: 32 });
   const content = `${payload.licenseId}:${payload.licenseKeyHash}:${payload.deviceFingerprint}:${payload.issuedAt}:${payload.lastValidatedAt}:${payload.expiresAt ?? 'LIFETIME'}`;
-  const signature = crypto.createHmac('sha256', TOKEN_SIGNING_SECRET).update(content).digest('hex');
+  const signature = crypto.createHmac('sha256', tokenSecret).update(content).digest('hex');
   return { ...payload, signature };
 }
 
 /**
- * Verify token payload signature
+ * Verify token payload signature (fail-closed and length-safe)
  */
 export function verifyTokenPayload(token: ActivationTokenPayload): boolean {
-  if (!token || !token.signature) return false;
+  if (!token || typeof token.signature !== 'string' || !token.signature) return false;
+  const secretRes = resolveStrongSecret('FEF_TOKEN_SECRET', { minLength: 32 });
+  if (!secretRes.ok || !secretRes.value) return false;
   const content = `${token.licenseId}:${token.licenseKeyHash}:${token.deviceFingerprint}:${token.issuedAt}:${token.lastValidatedAt}:${token.expiresAt ?? 'LIFETIME'}`;
-  const expectedSig = crypto.createHmac('sha256', TOKEN_SIGNING_SECRET).update(content).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(token.signature, 'utf8'), Buffer.from(expectedSig, 'utf8'));
+  const expectedSig = crypto.createHmac('sha256', secretRes.value).update(content).digest('hex');
+  return timingSafeStringEqual(token.signature, expectedSig);
 }
 
 /**

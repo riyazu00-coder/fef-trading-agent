@@ -4,27 +4,9 @@ import { licenseService } from '@/lib/licensing/license-service';
 import { getDeviceIdentity } from '@/lib/licensing/device-identity';
 import { loadLocalActivationToken, saveLocalActivationToken, clearLocalActivationToken } from '@/lib/licensing/local-token-manager';
 import { createSessionToken, verifySessionToken } from '@/lib/licensing/member-session-token';
+import { checkApiRateLimit } from '@/lib/security/rate-limiter';
 
 export const dynamic = 'force-dynamic';
-
-const SESSION_SECRET = process.env.FEF_SESSION_SECRET || 'FEF_CORTEX_MEMBER_SESSION_SECRET_V1';
-
-// In-memory rate limiting map for login attempts: ip -> { count, lastAttempt }
-const loginAttemptMap = new Map<string, { count: number; resetAt: number }>();
-
-function checkRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const entry = loginAttemptMap.get(ip);
-  if (!entry || now > entry.resetAt) {
-    loginAttemptMap.set(ip, { count: 1, resetAt: now + 60 * 1000 }); // 1 min window
-    return true;
-  }
-  if (entry.count >= 10) { // max 10 attempts per minute
-    return false;
-  }
-  entry.count++;
-  return true;
-}
 
 
 /**
@@ -56,18 +38,19 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    const member = licenseService.getMemberById(verification.memberId);
-    if (!member) {
+    const member = await licenseService.getMemberById(verification.memberId);
+    if (!member || member.status !== 'ACTIVE') {
       return NextResponse.json({
         authenticated: false,
         member: null,
         license: null,
         isDeviceAuthorized: false,
+        ...(member && member.status === 'SUSPENDED' ? { reason: 'ACCOUNT_SUSPENDED' } : {}),
       });
     }
 
     const isMaster = member.role === 'MASTER';
-    const license = !isMaster && member.assignedLicenseId ? licenseService.getLicenseForMember(member.memberId) : null;
+    const license = !isMaster && member.assignedLicenseId ? await licenseService.getLicenseForMember(member.memberId) : null;
     const currentDevice = getDeviceIdentity();
     const localToken = loadLocalActivationToken();
 
@@ -123,8 +106,9 @@ export async function GET(req: NextRequest) {
       },
       isDeviceAuthorized,
     });
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+  } catch {
+    console.error('[MEMBER AUTH GET ERROR]: INTERNAL_SERVER_ERROR');
+    return NextResponse.json({ error: 'INTERNAL_SERVER_ERROR' }, { status: 500 });
   }
 }
 
@@ -139,7 +123,8 @@ export async function POST(req: NextRequest) {
     const action = body.action || 'LOGIN';
 
     if (action === 'LOGIN') {
-      if (!checkRateLimit(ip)) {
+      const rl = await checkApiRateLimit('member-login', ip, 10, 60);
+      if (!rl.allowed) {
         return NextResponse.json(
           { success: false, error: 'RATE_LIMITED', message: 'Too many login attempts. Please wait 1 minute.' },
           { status: 429 }
@@ -152,7 +137,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Username or email, and password are required.' }, { status: 400 });
       }
 
-      const member = licenseService.authenticateMember(identifier, password);
+      const member = await licenseService.authenticateMember(identifier, password);
       if (!member) {
         return NextResponse.json({ success: false, error: 'INVALID_CREDENTIALS', message: 'Invalid username/email or password.' }, { status: 401 });
       }
@@ -210,12 +195,20 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'INVALID_SESSION' }, { status: 401 });
       }
 
+      const member = await licenseService.getMemberById(verification.memberId);
+      if (!member || member.status !== 'ACTIVE') {
+        return NextResponse.json(
+          { success: false, error: 'ACCOUNT_SUSPENDED', message: 'Account is inactive or suspended.' },
+          { status: 403 }
+        );
+      }
+
       const { oldPassword, newPassword } = body;
       if (!oldPassword || !newPassword) {
         return NextResponse.json({ success: false, message: 'Current and new password are required.' }, { status: 400 });
       }
 
-      const changeRes = licenseService.changeMemberPassword(verification.memberId, oldPassword, newPassword);
+      const changeRes = await licenseService.changeMemberPassword(verification.memberId, oldPassword, newPassword);
       if (!changeRes.success) {
         return NextResponse.json({ success: false, message: changeRes.message }, { status: 400 });
       }
@@ -237,9 +230,15 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'INVALID_SESSION', message: 'Session expired. Please sign in again.' }, { status: 401 });
       }
 
-      const member = licenseService.getMemberById(verification.memberId);
+      const member = await licenseService.getMemberById(verification.memberId);
       if (!member) {
         return NextResponse.json({ success: false, error: 'MEMBER_NOT_FOUND', message: 'Member profile not found.' }, { status: 404 });
+      }
+      if (member.status !== 'ACTIVE') {
+        return NextResponse.json(
+          { success: false, error: 'ACCOUNT_SUSPENDED', message: 'Account is inactive or suspended.' },
+          { status: 403 }
+        );
       }
 
       if (member.role === 'MASTER') {
@@ -250,7 +249,7 @@ export async function POST(req: NextRequest) {
       }
 
       const currentDevice = getDeviceIdentity();
-      const authResult = licenseService.authorizeMemberDevice(member.memberId, currentDevice.fingerprint);
+      const authResult = await licenseService.authorizeMemberDevice(member.memberId, currentDevice.fingerprint);
 
       if (!authResult.success) {
         return NextResponse.json({
@@ -272,7 +271,8 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: false, error: 'UNSUPPORTED_ACTION' }, { status: 400 });
-  } catch (err: any) {
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+  } catch {
+    console.error('[MEMBER AUTH POST ERROR]: INTERNAL_SERVER_ERROR');
+    return NextResponse.json({ success: false, error: 'INTERNAL_SERVER_ERROR' }, { status: 500 });
   }
 }

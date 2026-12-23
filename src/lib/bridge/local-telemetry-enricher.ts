@@ -54,33 +54,10 @@ export async function enrichTelemetryWithLocalMarketData(baseStatus: any): Promi
       const localQuotes = await localProvider.getLatestQuotes();
       const localQuoteKeys = Object.keys(localQuotes || {});
       const hasLocalQuotes = localQuoteKeys.length > 0;
+      const HEARTBEAT_FRESH_MAX_MS = 20_000;
+      const LIVE_QUOTE_MAX_AGE_MS = 30_000;
 
-      const mergedQuotes: Record<string, any> = {
-        ...(baseStatus?.quotes || {}),
-      };
-
-      if (hasLocalQuotes) {
-        for (const [sym, quoteVal] of Object.entries(localQuotes)) {
-          const q = quoteVal as any;
-          mergedQuotes[sym] = {
-            symbol: q.brokerSymbol || sym,
-            canonicalSymbol: q.canonicalSymbol,
-            bid: q.bid,
-            ask: q.ask,
-            mid: q.mid,
-            spread: q.spread,
-            digits: q.digits,
-            timestamp: q.quoteTimestamp,
-            ageMs: q.ageMs,
-            freshness: q.freshness,
-            source: 'MT5_BROKER',
-            storage: 'LOCAL_SQLITE',
-            isExecutable: false,
-          };
-        }
-      }
-
-      // Explicit Terminal Disconnect check
+      // Explicit Terminal Disconnect check from live bridge
       const explicitDisconnect = Boolean(
         baseStatus && (
           (baseStatus.terminal && (baseStatus.terminal.connected === false || baseStatus.terminal.terminalConnected === false)) ||
@@ -88,40 +65,156 @@ export async function enrichTelemetryWithLocalMarketData(baseStatus: any): Promi
         )
       );
 
-      // Robust boolean state determination:
-      // Bridge online & fresh OR SQLite with verified fresh broker data
-      const isBridgeOnline = Boolean(baseStatus && (baseStatus.mt5Connected || baseStatus.localBridge === 'ONLINE'));
-      const isDbLive = Boolean(health.brokerConnected && health.feedStatus !== 'OFFLINE');
-      const isMt5Conn = !explicitDisconnect && (Boolean(baseStatus?.mt5Connected) || (isDbLive && hasLocalQuotes));
+      // Bridge liveness & EA heartbeat freshness MUST come from current bridge telemetry,
+      // NEVER from historical persisted SQLite rows.
+      const bridgeReachable = Boolean(
+        baseStatus && (baseStatus.bridgeReachable === true || baseStatus.localBridge === 'ONLINE')
+      );
+      const rawHeartbeatAge =
+        baseStatus && typeof baseStatus.heartbeatAgeMs === 'number' && Number.isFinite(baseStatus.heartbeatAgeMs) && baseStatus.heartbeatAgeMs >= 0
+          ? baseStatus.heartbeatAgeMs
+          : null;
+      const eaHeartbeatFresh = Boolean(
+        bridgeReachable && (
+          typeof baseStatus?.eaHeartbeatFresh === 'boolean'
+            ? baseStatus.eaHeartbeatFresh
+            : (rawHeartbeatAge !== null && rawHeartbeatAge <= HEARTBEAT_FRESH_MAX_MS)
+        )
+      );
+      const terminalConnected = Boolean(
+        bridgeReachable &&
+        !explicitDisconnect &&
+        eaHeartbeatFresh &&
+        (baseStatus?.terminalConnected === true ||
+          baseStatus?.terminal?.terminalConnected === true ||
+          baseStatus?.terminal?.connected === true)
+      );
+      const isMt5Conn = Boolean(
+        bridgeReachable &&
+        terminalConnected &&
+        eaHeartbeatFresh &&
+        baseStatus?.mt5Connected === true
+      );
+
+      const mergedQuotes: Record<string, any> = {
+        ...(baseStatus?.quotes || {}),
+      };
+
+      let freshBrokerQuotesCount = 0;
+      if (hasLocalQuotes) {
+        for (const [sym, quoteVal] of Object.entries(localQuotes)) {
+          const q = quoteVal as any;
+          const ageMs = typeof q.ageMs === 'number' && Number.isFinite(q.ageMs) ? q.ageMs : Infinity;
+          const isQuoteFresh = isMt5Conn && ageMs <= LIVE_QUOTE_MAX_AGE_MS;
+          if (isQuoteFresh && Number(q.bid) > 0 && Number(q.ask) > 0) {
+            freshBrokerQuotesCount++;
+          }
+
+          // Preserve live bridge quote when present; otherwise annotate SQLite quote honestly as historical/cached
+          const existingLiveQuote = baseStatus?.quotes?.[sym];
+          if (isMt5Conn && existingLiveQuote && existingLiveQuote.freshness === 'FRESH' && !existingLiveQuote.isStale) {
+            mergedQuotes[sym] = {
+              ...existingLiveQuote,
+              quoteSource: 'LIVE_BRIDGE',
+              isHistorical: false,
+            };
+          } else {
+            mergedQuotes[sym] = {
+              symbol: q.brokerSymbol || sym,
+              canonicalSymbol: q.canonicalSymbol,
+              bid: q.bid,
+              ask: q.ask,
+              mid: q.mid,
+              spread: q.spread,
+              digits: q.digits,
+              timestamp: q.quoteTimestamp,
+              ageMs: q.ageMs,
+              freshness: isQuoteFresh ? 'FRESH' : (ageMs <= 60_000 ? 'STALE' : 'HISTORICAL_CACHED'),
+              isStale: !isQuoteFresh,
+              isHistorical: !isMt5Conn || !isQuoteFresh,
+              quoteSource: isQuoteFresh ? 'LIVE_BRIDGE' : 'LOCAL_SQLITE_CACHED',
+              source: 'MT5_BROKER',
+              storage: 'LOCAL_SQLITE',
+              isExecutable: false,
+            };
+          }
+        }
+      }
+
+      const liveQuotesFromBridge = Boolean(
+        isMt5Conn && (
+          baseStatus?.liveQuotesAvailable === true ||
+          Object.values(baseStatus?.quotes || {}).some(
+            (q: any) => q && q.freshness === 'FRESH' && !q.isStale && Number(q.bid) > 0 && Number(q.ask) > 0
+          )
+        )
+      );
+      const liveQuotesAvailable = isMt5Conn && (liveQuotesFromBridge || freshBrokerQuotesCount > 0);
+      const historicalQuotesAvailable = hasLocalQuotes && !liveQuotesAvailable;
+
+      let diagnosticReason = baseStatus?.diagnosticReason || '';
+      if (!bridgeReachable) {
+        diagnosticReason = hasLocalQuotes ? 'BRIDGE_OFFLINE_SERVING_CACHED_SQLITE' : 'BRIDGE_UNREACHABLE';
+      } else if (!eaHeartbeatFresh) {
+        diagnosticReason = baseStatus?.lastHeartbeat ? 'EA_HEARTBEAT_STALE' : 'NO_EA_HEARTBEAT';
+      } else if (!terminalConnected) {
+        diagnosticReason = 'MT5_TERMINAL_DISCONNECTED';
+      } else if (!liveQuotesAvailable) {
+        diagnosticReason = 'CONNECTED_NO_LIVE_QUOTES';
+      } else if (!diagnosticReason) {
+        diagnosticReason = 'LIVE_TELEMETRY_ACTIVE';
+      }
+
+      // Preserve feedStatus union ('LIVE' | 'FALLBACK' | 'OFFLINE') truthfully:
+      // 'LIVE' strictly requires fresh bridge heartbeat + connected terminal + fresh quote.
+      const feedStatus: 'LIVE' | 'FALLBACK' | 'OFFLINE' =
+        isMt5Conn && liveQuotesAvailable
+          ? 'LIVE'
+          : (hasLocalQuotes ? 'FALLBACK' : 'OFFLINE');
+
+      const state = isMt5Conn
+        ? (baseStatus?.state || 'CONNECTED_READ_ONLY')
+        : (!bridgeReachable
+          ? 'MT5_OFFLINE'
+          : (!eaHeartbeatFresh
+            ? (baseStatus?.lastHeartbeat ? 'STALE' : 'BRIDGE_ONLINE_NO_EA')
+            : 'TERMINAL_DISCONNECTED'));
 
       // Measured connection states for transparency
       const measuredStates = {
-        processRunning: true,
-        terminalConnected: !explicitDisconnect && (health.brokerConnected || Boolean(baseStatus?.terminal?.connected || baseStatus?.terminal?.terminalConnected)),
-        eaAttached: Boolean(baseStatus?.terminal?.build || health.broker),
-        eaHeartbeatFresh: baseStatus?.heartbeatAgeMs != null ? baseStatus.heartbeatAgeMs <= 20000 : (health.lastPersistenceAgeMs != null && health.lastPersistenceAgeMs <= 20000),
-        brokerQuotesFresh: hasLocalQuotes && Object.values(localQuotes).some((q: any) => typeof q.ageMs === 'number' && q.ageMs <= 30000),
+        processRunning: bridgeReachable,
+        terminalConnected,
+        eaAttached: Boolean(bridgeReachable && (baseStatus?.lastHeartbeat || (typeof baseStatus?.heartbeatCount === 'number' && baseStatus.heartbeatCount > 0))),
+        eaHeartbeatFresh,
+        brokerQuotesFresh: liveQuotesAvailable,
         localDatabaseWritable: health.localDatabase === 'ONLINE',
-        cockpitDataFresh: hasLocalQuotes,
+        cockpitDataFresh: liveQuotesAvailable,
       };
 
       const enriched = {
-        success: true,
+        success: Boolean(baseStatus?.success || bridgeReachable),
         ...(baseStatus || {}),
         localDatabase: 'ONLINE',
         storageMode: 'LOCAL',
         cloudSync: 'DISABLED',
+        bridgeReachable,
+        terminalConnected,
+        eaHeartbeatFresh,
+        liveQuotesAvailable,
+        historicalQuotesAvailable,
+        diagnosticReason,
+        state,
         mt5Connected: isMt5Conn,
-        brokerConnected: !explicitDisconnect && (health.brokerConnected || Boolean(baseStatus?.terminal?.connected || baseStatus?.terminal?.terminalConnected)),
+        brokerConnected: terminalConnected,
         quotesAvailable: hasLocalQuotes ? localQuoteKeys.length : (baseStatus?.quotesAvailable || 0),
         quotes: mergedQuotes,
         allQuotes: mergedQuotes,
         symbols: hasLocalQuotes ? localQuoteKeys : (baseStatus?.symbols || []),
         execution: 'READ_ONLY',
         operatingMode: 'READ_ONLY',
-        feedStatus: !explicitDisconnect && (health.feedStatus === 'LIVE' || isMt5Conn) ? 'LIVE' : (hasLocalQuotes ? 'FALLBACK' : 'OFFLINE'),
-        broker: health.broker || baseStatus?.broker || baseStatus?.terminal?.broker,
-        server: health.server || baseStatus?.server || baseStatus?.terminal?.server,
+        feedStatus,
+        broker: baseStatus?.broker || baseStatus?.terminal?.broker || health.broker,
+        server: baseStatus?.server || baseStatus?.terminal?.server || health.server,
         measuredStates,
       };
       return sanitizePayload(enriched);

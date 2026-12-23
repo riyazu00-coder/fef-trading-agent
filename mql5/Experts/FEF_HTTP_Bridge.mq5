@@ -21,6 +21,7 @@ input group "=== Telemetry Cadence Configuration ==="
 input int      InpHeartbeatSeconds       = 2;                           // Heartbeat Cadence (Seconds)
 input int      InpCandleBatchSymbols     = 2;                           // Symbols per candle batch (1-3 recommended)
 input int      InpCandleBatchIntervalSec = 2;                           // Interval between candle batches (Seconds)
+input bool     InpVerboseHttpLogs        = false;                       // Log every routine HTTP 200 request/response (Off prevents ~40MB/day log growth)
 
 //--- Dynamic Runtime Authentication Token (Held in memory only, never logged or exposed)
 string g_runtime_auth_token = "";
@@ -83,9 +84,9 @@ enum ENUM_FEF_OPERATING_MODE
    MODE_DEMO_EXECUTION  = 1   // DEMO_EXECUTION (Controlled MT5 Demo Orders)
 };
 
-input ENUM_FEF_OPERATING_MODE InpOperatingMode = MODE_DEMO_EXECUTION; // Canonical Armed Execution Mode
+input ENUM_FEF_OPERATING_MODE InpOperatingMode = MODE_READ_ONLY; // Canonical READ_ONLY telemetry mode (order transport locked)
 
-#define OPERATING_MODE (InpOperatingMode == MODE_DEMO_EXECUTION ? "DEMO_EXECUTION" : "READ_ONLY")
+#define OPERATING_MODE "READ_ONLY"
 
 //--- Telemetry Timing State
 datetime g_last_heartbeat_time = 0;
@@ -295,8 +296,9 @@ int PostJson(string endpoint, string jsonPayload, string &responseString)
    int jsonChars = StringLen(jsonPayload);
    int httpBytes = ArraySize(postData);
 
-   // Diagnostic logging (candle frames omit high-frequency verbose lines to eliminate Wine I/O lag)
-   if(endpoint != "/mt5/candles")
+   // Diagnostic logging: verbose per-request lines disabled by default to prevent ~40MB/day Experts log growth.
+   // All errors, WebRequest failures, auth failures, and first-connect transitions are ALWAYS logged.
+   if(InpVerboseHttpLogs && endpoint != "/mt5/candles")
    {
       Print("[FEF-HTTP] endpoint=", endpoint);
       Print("[FEF-HTTP] JSON chars=", jsonChars, " | HTTP bytes=", httpBytes);
@@ -325,7 +327,7 @@ int PostJson(string endpoint, string jsonPayload, string &responseString)
          Print("[FEF-HTTP] Bridge connected: HTTP ", httpStatus, " on ", endpoint);
          g_bridge_connected = true;
       }
-      if(endpoint != "/mt5/candles")
+      if(InpVerboseHttpLogs && endpoint != "/mt5/candles")
       {
          Print("[FEF-HTTP] Response status: ", httpStatus, " on ", endpoint);
       }
@@ -953,7 +955,7 @@ void PushCandlesBatch(int batchSize)
    g_candle_batch_seq++;
    uint durationMs = GetTickCount() - startTick;
 
-   if(g_candle_batch_seq % 5 == 1)
+   if(InpVerboseHttpLogs && g_candle_batch_seq % 5 == 1)
    {
       PrintFormat("[FEF-HTTP] Candle batch %u complete: %d symbols (next idx %d/%d) in %u ms",
                   g_candle_batch_seq, processedSymbols, g_candle_sync_symbol_idx, total, durationMs);
@@ -968,171 +970,17 @@ void PushCandles()
 }
 
 //+------------------------------------------------------------------+
-//| Execute Controlled Demo Order (DEMO ONLY)                        |
+//| Pending Order Handler (DISABLED — STRICT READ_ONLY LOCK)         |
 //+------------------------------------------------------------------+
 void HandlePendingOrder(string resp)
 {
-   // Safety check 1: Hard block on Real accounts
-   ENUM_ACCOUNT_TRADE_MODE tradeMode = (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE);
-   if(tradeMode == ACCOUNT_TRADE_MODE_REAL)
+   // Canonical Global READ_ONLY Lock: All order submission paths are disabled.
+   // Zero OrderSend() calls exist in this EA build.
+   if(StringFind(resp, "\"pendingOrder\":{") >= 0 || StringFind(resp, "\"has_orders\":true") >= 0)
    {
-      Print("✕ [FEF-SECURITY] Real account execution blocked! InpOperatingMode forced to READ_ONLY.");
-      return;
+      Print("✕ [FEF-SECURITY] GLOBAL_READ_ONLY_LOCK: Incoming order payload ignored. MT5 order transport is disabled.");
    }
-
-   // Safety check 2: EA Operating mode
-   if(InpOperatingMode != MODE_DEMO_EXECUTION)
-   {
-      Print("✕ [FEF-SECURITY] Operating mode is READ_ONLY. Execution rejected. Set InpOperatingMode=MODE_DEMO_EXECUTION to dispatch.");
-      return;
-   }
-
-   int orderPos = StringFind(resp, "\"pendingOrder\":{");
-   int ordersArrayPos = StringFind(resp, "\"orders\":[");
-   if(orderPos < 0 && ordersArrayPos < 0) return; // No pending order
-
-   string requestId   = "";
-   string brokerSym   = "";
-   string orderType   = "";
-   double volume      = 0.0;
-   double sl          = 0.0;
-   double tp          = 0.0;
-   double maxSlippage = 3.0;
-
-   if(ordersArrayPos >= 0)
-   {
-      string orderSub = StringSubstr(resp, ordersArrayPos);
-      requestId   = JsonExtractString(orderSub, "id");
-      if(StringLen(requestId) == 0) requestId = JsonExtractString(orderSub, "requestId");
-      brokerSym   = JsonExtractString(orderSub, "symbol");
-      if(StringLen(brokerSym) == 0) brokerSym = JsonExtractString(orderSub, "brokerSymbol");
-
-      long cmd = JsonExtractLong(orderSub, "cmd");
-      orderType = JsonExtractString(orderSub, "orderType");
-      if(StringLen(orderType) == 0) orderType = JsonExtractString(orderSub, "direction");
-      if(StringLen(orderType) == 0)
-      {
-         orderType = (cmd == 0) ? "BUY" : "SELL";
-      }
-
-      volume      = JsonExtractDouble(orderSub, "volume");
-      sl          = JsonExtractDouble(orderSub, "sl");
-      tp          = JsonExtractDouble(orderSub, "tp");
-      maxSlippage = JsonExtractDouble(orderSub, "maxSlippagePips");
-   }
-   else if(orderPos >= 0)
-   {
-      string orderSub = StringSubstr(resp, orderPos);
-      requestId   = JsonExtractString(orderSub, "requestId");
-      if(StringLen(requestId) == 0) requestId = JsonExtractString(orderSub, "id");
-      brokerSym   = JsonExtractString(orderSub, "brokerSymbol");
-      if(StringLen(brokerSym) == 0) brokerSym = JsonExtractString(orderSub, "symbol");
-      orderType   = JsonExtractString(orderSub, "orderType");
-      if(StringLen(orderType) == 0) orderType = JsonExtractString(orderSub, "direction");
-      volume      = JsonExtractDouble(orderSub, "volume");
-      sl          = JsonExtractDouble(orderSub, "sl");
-      tp          = JsonExtractDouble(orderSub, "tp");
-      maxSlippage = JsonExtractDouble(orderSub, "maxSlippagePips");
-   }
-
-   if(maxSlippage <= 0) maxSlippage = 3.0;
-
-   if(StringLen(requestId) == 0 || StringLen(brokerSym) == 0)
-   {
-      Print("✕ [FEF-DEMO-EXECUTE] Malformed order payload: missing requestId or brokerSymbol.");
-      return;
-   }
-
-   string resolved = ResolveBrokerSymbol(brokerSym);
-   if(StringLen(resolved) > 0)
-   {
-      brokerSym = resolved;
-   }
-
-   Print("⚡ [FEF-DEMO-EXECUTE] Dispatching demo order: ReqID=", requestId, " | ", orderType, " ", DoubleToString(volume, 2), " ", brokerSym, " | SL: ", DoubleToString(sl, 5), " | TP: ", DoubleToString(tp, 5));
-
-   MqlTradeRequest req;
-   MqlTradeResult  res;
-   ZeroMemory(req);
-   ZeroMemory(res);
-
-   req.action = TRADE_ACTION_DEAL;
-   req.symbol = brokerSym;
-   req.volume = volume;
-   req.type   = (orderType == "SELL" ? ORDER_TYPE_SELL : ORDER_TYPE_BUY);
-   req.price  = (req.type == ORDER_TYPE_BUY ? SymbolInfoDouble(brokerSym, SYMBOL_ASK) : SymbolInfoDouble(brokerSym, SYMBOL_BID));
-   req.sl     = sl;
-   req.tp     = tp;
-
-   // Point & Slippage
-   double point = SymbolInfoDouble(brokerSym, SYMBOL_POINT);
-   int digits = (int)SymbolInfoInteger(brokerSym, SYMBOL_DIGITS);
-   double pipSize = (digits == 3 || digits == 5) ? point * 10 : point;
-   if(pipSize <= 0) pipSize = point > 0 ? point : 0.0001;
-   req.deviation = (ulong)MathRound((maxSlippage * pipSize) / (point > 0 ? point : 1));
-
-   req.magic = InpMagicNumber;
-   req.comment = "FEF-" + StringSubstr(requestId, 0, 16);
-
-   // Determine supported filling mode
-   uint filling = (uint)SymbolInfoInteger(brokerSym, SYMBOL_FILLING_MODE);
-   if((filling & SYMBOL_FILLING_IOC) != 0)
-      req.type_filling = ORDER_FILLING_IOC;
-   else if((filling & SYMBOL_FILLING_FOK) != 0)
-      req.type_filling = ORDER_FILLING_FOK;
-   else
-      req.type_filling = ORDER_FILLING_RETURN;
-
-   // Canonical Global READ_ONLY Lock: Order transport strictly disabled
-   Print("✕ [FEF-SECURITY] GLOBAL_READ_ONLY_LOCK: MT5 order transport disabled.");
-   res.retcode = 10027; // TRADE_RETCODE_CLIENT_DISABLES_AT
    return;
-
-   ResetLastError();
-   bool sent = OrderSend(req, res);
-   int lastErr = GetLastError();
-
-   double currentBid = SymbolInfoDouble(brokerSym, SYMBOL_BID);
-   double currentAsk = SymbolInfoDouble(brokerSym, SYMBOL_ASK);
-   double spreadPips = (currentAsk - currentBid) / (pipSize > 0 ? pipSize : 1.0);
-
-   bool success = sent && (res.retcode == TRADE_RETCODE_DONE || res.retcode == TRADE_RETCODE_PLACED);
-   string retDesc = GetRetcodeDescription(res.retcode);
-
-   if(success)
-   {
-      Print("✓ [FEF-DEMO-EXECUTE] Order SUCCESS: Ticket=", res.order, " Deal=", res.deal, " Retcode=", res.retcode, " (", retDesc, ") Volume=", DoubleToString(res.volume, 2), " Price=", DoubleToString(res.price, digits));
-   }
-   else
-   {
-      Print("✕ [FEF-DEMO-EXECUTE] Order REJECTED/FAILED: Retcode=", res.retcode, " (", retDesc, ") LastError=", lastErr);
-   }
-
-   string resultJson = "{";
-   resultJson += "\"requestId\":\"" + JsonEscape(requestId) + "\",";
-   resultJson += "\"success\":" + (success ? "true" : "false") + ",";
-   resultJson += "\"ticket\":" + IntegerToString((long)res.order) + ",";
-   resultJson += "\"orderTicket\":" + IntegerToString((long)res.order) + ",";
-   resultJson += "\"deal\":" + IntegerToString((long)res.deal) + ",";
-   resultJson += "\"symbol\":\"" + JsonEscape(brokerSym) + "\",";
-   resultJson += "\"volume\":" + DoubleToString(res.volume > 0 ? res.volume : volume, 2) + ",";
-   resultJson += "\"price\":" + DoubleToString(res.price > 0 ? res.price : req.price, digits) + ",";
-   resultJson += "\"bid\":" + DoubleToString(currentBid, digits) + ",";
-   resultJson += "\"ask\":" + DoubleToString(currentAsk, digits) + ",";
-   resultJson += "\"spread\":" + DoubleToString(spreadPips, 1) + ",";
-   resultJson += "\"retcode\":" + IntegerToString(res.retcode) + ",";
-   resultJson += "\"retcodeDescription\":\"" + JsonEscape(retDesc) + "\",";
-   resultJson += "\"comment\":\"" + JsonEscape(res.comment) + "\",";
-   resultJson += "\"timestamp\":" + IntegerToString((long)TimeLocal() * 1000);
-   resultJson += "}";
-
-   string postResp = "";
-   PostJson("/mt5/order-result", resultJson, postResp);
-   PostJson("/mt5/execution-result", resultJson, postResp);
-
-   // Immediately push refreshed positions and account
-   PushPositions();
-   PushAccount();
 }
 
 //+------------------------------------------------------------------+
@@ -1146,16 +994,20 @@ int OnInit()
    Print("[FEF-HTTP] Operating Mode: ", OPERATING_MODE);
    Print("[FEF-HTTP] Zero DLL Imports — Native MQL5 WebRequest Transport");
 
-   // CRITICAL SECURITY ENFORCEMENT: LIVE ACCOUNTS ARE PERMANENTLY LOCKED OUT OF EXECUTION
+   // CRITICAL SECURITY ENFORCEMENT: GLOBAL READ_ONLY LOCK
    ENUM_ACCOUNT_TRADE_MODE tradeMode = (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE);
-   if(tradeMode == ACCOUNT_TRADE_MODE_REAL)
+   if(InpOperatingMode != MODE_READ_ONLY)
    {
-      if(InpOperatingMode == MODE_DEMO_EXECUTION)
+      if(tradeMode == ACCOUNT_TRADE_MODE_REAL)
       {
-         Alert("CRITICAL SECURITY ERROR: LIVE ACCOUNTS ARE NOT PERMITTED FOR EXECUTION. InpOperatingMode must be MODE_READ_ONLY on real accounts.");
-         Print("✕ [FEF-HTTP] REAL ACCOUNT DETECTED WITH DEMO_EXECUTION. Terminating EA.");
+         Alert("CRITICAL SECURITY ERROR: LIVE ACCOUNTS ARE NOT PERMITTED FOR EXECUTION. InpOperatingMode must be MODE_READ_ONLY.");
+         Print("✕ [FEF-HTTP] REAL ACCOUNT DETECTED WITH NON-READ_ONLY MODE. Terminating EA.");
          return INIT_FAILED;
       }
+      Print("⚠ [FEF-HTTP] GLOBAL_READ_ONLY_LOCK: InpOperatingMode overridden to READ_ONLY. Order transport is disabled.");
+   }
+   if(tradeMode == ACCOUNT_TRADE_MODE_REAL)
+   {
       Print("⚠ [FEF-HTTP] Real account detected. Strict read-only telemetry only. Execution locked.");
    }
 

@@ -167,16 +167,19 @@ function MarketsPageContent() {
             filteredMarkets.map((row) => {
               const liveData = allAssets[row.symbol];
               const price = liveData ? liveData.price : row.basePrice;
+              const isPriceUnavailable = liveData?.source === 'UNAVAILABLE' || !Number.isFinite(price) || price <= 0;
+              const effectiveFeedStatus = isPriceUnavailable ? 'DATA LIMITED' : (liveData?.feedStatus || row.feedStatus);
               const change = liveData ? liveData.change24h : row.typicalDailyChangePct;
               const spread = liveData ? liveData.spread : row.typicalSpread;
               const isPos = change >= 0;
 
-              const formattedPrice =
-                row.category === 'CRYPTO' || row.category === 'INDICES'
-                  ? `$${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                  : row.category === 'METALS' || row.category === 'COMMODITIES'
-                  ? `$${price.toFixed(row.decimalPrecision)}`
-                  : price.toFixed(row.decimalPrecision);
+              const formattedPrice = isPriceUnavailable
+                ? 'N/A'
+                : row.category === 'CRYPTO' || row.category === 'INDICES'
+                ? `$${price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                : row.category === 'METALS' || row.category === 'COMMODITIES'
+                ? `$${price.toFixed(row.decimalPrecision)}`
+                : price.toFixed(row.decimalPrecision);
 
               return (
                 <div
@@ -310,16 +313,20 @@ function MarketsPageContent() {
                   filteredMarkets.map((row) => {
                     const liveData = allAssets[row.symbol];
                     const price = liveData ? liveData.price : row.basePrice;
+                    const isPriceUnavailable = liveData?.source === 'UNAVAILABLE' || !Number.isFinite(price) || price <= 0;
+                    const effectiveFeedStatus = isPriceUnavailable ? 'DATA LIMITED' : (liveData?.feedStatus || row.feedStatus);
+                    const effectiveProvider = isPriceUnavailable ? (liveData?.provider || 'UNAVAILABLE (Historical Only)') : row.feedProvider;
                     const change = liveData ? liveData.change24h : row.typicalDailyChangePct;
                     const spread = liveData ? liveData.spread : row.typicalSpread;
                     const isPos = change >= 0;
 
-                    const formattedPrice =
-                      row.category === 'CRYPTO' || row.category === 'INDICES'
-                        ? `$${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                        : row.category === 'METALS' || row.category === 'COMMODITIES'
-                        ? `$${price.toFixed(row.decimalPrecision)}`
-                        : price.toFixed(row.decimalPrecision);
+                    const formattedPrice = isPriceUnavailable
+                      ? 'N/A'
+                      : row.category === 'CRYPTO' || row.category === 'INDICES'
+                      ? `$${price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                      : row.category === 'METALS' || row.category === 'COMMODITIES'
+                      ? `$${price.toFixed(row.decimalPrecision)}`
+                      : price.toFixed(row.decimalPrecision);
 
                     return (
                       <tr
@@ -362,7 +369,12 @@ function MarketsPageContent() {
                         </td>
 
                         <td className="p-3.5 text-right font-bold text-[#F8FAFC] text-sm font-mono">
-                          {formattedPrice}
+                          <span title={isPriceUnavailable ? 'Live quote unavailable — see historical candles' : undefined}>
+                            {formattedPrice}
+                          </span>
+                          {isPriceUnavailable && (
+                            <div className="text-[8px] font-sans font-normal text-amber-400/90">LIVE UNAVAILABLE</div>
+                          )}
                         </td>
 
                         <td className="p-3.5 text-right font-bold font-mono">
@@ -379,19 +391,19 @@ function MarketsPageContent() {
                         <td className="p-3.5">
                           <span
                             className={`text-[9px] px-2 py-0.5 rounded border font-mono font-bold ${
-                              row.feedStatus === 'LIVE'
+                              effectiveFeedStatus === 'LIVE'
                                 ? 'bg-emerald-500/20 text-[#34D399] border-emerald-500/30'
-                                : row.feedStatus === 'DEMO'
+                                : effectiveFeedStatus === 'DEMO'
                                 ? 'bg-cyan-500/20 text-[#67E8F9] border-cyan-500/30'
                                 : 'bg-amber-500/20 text-[#FBBF24] border-amber-500/30'
                             }`}
                           >
-                            {row.feedStatus}
+                            {effectiveFeedStatus}
                           </span>
                         </td>
 
                         <td className="p-3.5 text-[#94A3B8] text-[10px] font-sans">
-                          {row.feedProvider}
+                          {effectiveProvider}
                         </td>
 
                         <td className="p-3.5 text-center">

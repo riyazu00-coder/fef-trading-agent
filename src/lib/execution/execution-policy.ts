@@ -1,9 +1,8 @@
 /**
  * Canonical MT5 execution policy.
  *
- * Mode: ARMED_WITH_CONFIRMATION.
- * MT5 order transport is enabled when validated through human confirmation guard
- * with fail-closed trade protection invariants (strictly positive SL/TP1 and valid geometry).
+ * Mode: READ_ONLY (GLOBAL_READ_ONLY_LOCK active).
+ * MT5 order transport is disabled across EA, local bridge, connector, API, and UI.
  */
 export type AccountTradeMode = 'DEMO' | 'REAL' | 'UNKNOWN';
 
@@ -196,5 +195,181 @@ export function evaluateMt5ExecutionPermission() {
     operatingMode: CANONICAL_EXECUTION_MODE,
     error: isMt5OrderTransportAllowed() ? null : READ_ONLY_EXECUTION_ERROR,
   } as const;
+}
+
+export const MAX_RISK_PCT_PER_TRADE = 0.50;
+export const MAX_INTRADAY_DRAWDOWN_PCT = 2.0;
+
+export interface ServerRiskGuardianInput {
+  account?: {
+    broker?: string;
+    server?: string;
+    maskedLogin?: string;
+    equity?: number;
+    balance?: number;
+    floatingPnlPct?: number;
+  } | null;
+  volume: number;
+  entryPrice: number;
+  slPrice: number;
+  contractSize?: number;
+  dailyDrawdownPct?: number;
+  pinnedIdentity?: {
+    broker?: string;
+    server?: string;
+    maskedLogin?: string;
+  };
+  maxRiskPct?: number;
+  maxIntradayDrawdownPct?: number;
+}
+
+export interface ServerRiskGuardianResult {
+  allowed: boolean;
+  riskPct?: number;
+  error: { code: string; message: string } | null;
+}
+
+/**
+ * Authoritative server-side Risk Guardian check.
+ * Enforces account identity pinning, max risk per trade (0.50% equity),
+ * and max intraday drawdown cap (-2.0% equity).
+ */
+export function evaluateServerRiskGuardian(
+  input: ServerRiskGuardianInput
+): ServerRiskGuardianResult {
+  const maxRiskPct = typeof input.maxRiskPct === 'number' && input.maxRiskPct > 0
+    ? Math.min(input.maxRiskPct, MAX_RISK_PCT_PER_TRADE)
+    : MAX_RISK_PCT_PER_TRADE;
+  const maxDrawdownPct = typeof input.maxIntradayDrawdownPct === 'number' && input.maxIntradayDrawdownPct > 0
+    ? Math.min(input.maxIntradayDrawdownPct, MAX_INTRADAY_DRAWDOWN_PCT)
+    : MAX_INTRADAY_DRAWDOWN_PCT;
+
+  const account = input.account;
+  if (!account) {
+    return {
+      allowed: false,
+      error: {
+        code: 'ACCOUNT_TELEMETRY_MISSING',
+        message: 'Risk Guardian Gate: Verified MT5 account telemetry is required before execution.',
+      },
+    };
+  }
+
+  // 1. Broker account identity pinning (env defaults or explicit input)
+  const pinnedBroker = (input.pinnedIdentity?.broker ?? process.env.FEF_PINNED_BROKER ?? '').trim();
+  const pinnedServer = (input.pinnedIdentity?.server ?? process.env.FEF_PINNED_SERVER ?? '').trim();
+  const pinnedLogin = (input.pinnedIdentity?.maskedLogin ?? process.env.FEF_PINNED_ACCOUNT_LOGIN ?? '').trim();
+
+  if (pinnedBroker && (account.broker || '').trim().toLowerCase() !== pinnedBroker.toLowerCase()) {
+    return {
+      allowed: false,
+      error: {
+        code: 'ACCOUNT_IDENTITY_MISMATCH',
+        message: `Risk Guardian Gate: Connected broker does not match pinned broker identity.`,
+      },
+    };
+  }
+  if (pinnedServer && (account.server || '').trim().toLowerCase() !== pinnedServer.toLowerCase()) {
+    return {
+      allowed: false,
+      error: {
+        code: 'ACCOUNT_IDENTITY_MISMATCH',
+        message: `Risk Guardian Gate: Connected server does not match pinned server identity.`,
+      },
+    };
+  }
+  if (pinnedLogin && (account.maskedLogin || '').trim().toLowerCase() !== pinnedLogin.toLowerCase()) {
+    return {
+      allowed: false,
+      error: {
+        code: 'ACCOUNT_IDENTITY_MISMATCH',
+        message: `Risk Guardian Gate: Connected account login does not match pinned account identity.`,
+      },
+    };
+  }
+
+  // 2. Intraday drawdown / floating loss cap (-2.0% equity)
+  const equity = Number(account.equity);
+  const balance = Number(account.balance);
+  if (!Number.isFinite(equity) || equity <= 0) {
+    return {
+      allowed: false,
+      error: {
+        code: 'ACCOUNT_EQUITY_INVALID',
+        message: 'Risk Guardian Gate: Valid positive account equity is required for risk enforcement.',
+      },
+    };
+  }
+
+  const computedFloatingPct = Number.isFinite(account.floatingPnlPct)
+    ? Number(account.floatingPnlPct)
+    : (Number.isFinite(balance) && balance > 0 ? ((equity - balance) / balance) * 100 : 0);
+
+  if (computedFloatingPct <= -maxDrawdownPct) {
+    return {
+      allowed: false,
+      error: {
+        code: 'INTRADAY_DRAWDOWN_CAP_REACHED',
+        message: `Risk Guardian Gate: Account drawdown (${computedFloatingPct.toFixed(2)}%) has reached the -${maxDrawdownPct.toFixed(2)}% policy cap.`,
+      },
+    };
+  }
+
+  if (typeof input.dailyDrawdownPct === 'number' && Number.isFinite(input.dailyDrawdownPct) && input.dailyDrawdownPct >= maxDrawdownPct) {
+    return {
+      allowed: false,
+      error: {
+        code: 'INTRADAY_DRAWDOWN_CAP_REACHED',
+        message: `Risk Guardian Gate: Daily drawdown (${input.dailyDrawdownPct.toFixed(2)}%) exceeds the ${maxDrawdownPct.toFixed(2)}% policy cap.`,
+      },
+    };
+  }
+
+  // 3. Max risk per trade cap (0.50% equity)
+  const volume = Number(input.volume);
+  const entry = Number(input.entryPrice);
+  const sl = Number(input.slPrice);
+  const contractSize = Number(input.contractSize);
+
+  if (!Number.isFinite(volume) || volume <= 0 || !Number.isFinite(entry) || entry <= 0 || !Number.isFinite(sl) || sl <= 0) {
+    return {
+      allowed: false,
+      error: {
+        code: 'INVALID_RISK_PARAMETERS',
+        message: 'Risk Guardian Gate: Positive volume, entry price, and stop loss are required.',
+      },
+    };
+  }
+
+  if (!Number.isFinite(contractSize) || contractSize <= 0) {
+    return {
+      allowed: false,
+      error: {
+        code: 'CONTRACT_SPEC_UNAVAILABLE',
+        message: 'Risk Guardian Gate: Verified positive contractSize is required to calculate trade risk.',
+      },
+    };
+  }
+
+  const slDistance = Math.abs(entry - sl);
+  const estimatedRiskUsd = volume * contractSize * slDistance;
+  const riskPct = (estimatedRiskUsd / equity) * 100;
+
+  if (!Number.isFinite(riskPct) || riskPct > maxRiskPct + 1e-9) {
+    return {
+      allowed: false,
+      riskPct: Number(riskPct.toFixed(4)),
+      error: {
+        code: 'MAX_RISK_EXCEEDED',
+        message: `Risk Guardian Gate: Estimated trade risk (${riskPct.toFixed(2)}%) exceeds the ${maxRiskPct.toFixed(2)}% maximum per-trade policy cap.`,
+      },
+    };
+  }
+
+  return {
+    allowed: true,
+    riskPct: Number(riskPct.toFixed(4)),
+    error: null,
+  };
 }
 

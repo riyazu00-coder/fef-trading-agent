@@ -28,7 +28,7 @@ export const LiveExecutionTelemetryPanel: React.FC = () => {
   const brokerQuote = activeTelemetry?.quote || telemetry.allQuotes[activeSymbol] || telemetry.allQuotes[activeSymbol.toUpperCase()];
   const heartbeatAgeMs = typeof telemetry.heartbeatAgeMs === 'number'
     ? telemetry.heartbeatAgeMs
-    : telemetry.terminal?.lastHeartbeat
+    : (mounted && telemetry.terminal?.lastHeartbeat)
       ? (Date.now() - new Date(telemetry.terminal.lastHeartbeat).getTime())
       : null;
 
@@ -49,17 +49,20 @@ export const LiveExecutionTelemetryPanel: React.FC = () => {
 
   const isRemoteRelay = Boolean(telemetry.isRemote || (telemetry as any).transport?.includes('RELAY'));
   const pingMs = telemetry.terminal?.pingToBrokerMs ?? (telemetry.account as any)?.ping ?? null;
-  const quoteAgeMs = brokerQuote?.timestamp ? Math.max(0, Date.now() - brokerQuote.timestamp) : null;
+  const quoteAgeMs = (mounted && brokerQuote?.timestamp) ? Math.max(0, Date.now() - brokerQuote.timestamp) : null;
   const spreadPips = brokerQuote && brokerQuote.ask && brokerQuote.bid
     ? ((brokerQuote.ask - brokerQuote.bid) / ((brokerQuote as any).pipSize || 0.0001)).toFixed(1)
     : null;
 
-  // Authoritative execution mode determination
-  const accountMode = isMt5Connected && telemetry.account
-    ? telemetry.account.tradeMode === 'REAL'
-      ? 'LIVE (HARD-LOCKED 🔒)'
-      : 'DEMO ARMED ⚡'
-    : 'STANDBY / PAPER GATE';
+  // Authoritative execution mode determination — never claim ARMED while READ_ONLY
+  const isReadOnlyLocked = telemetry.operatingMode === 'READ_ONLY' || telemetry.readOnlyLockActive;
+  const accountMode = isReadOnlyLocked
+    ? 'READ ONLY — ORDER EXECUTION BLOCKED'
+    : isMt5Connected && telemetry.account
+      ? telemetry.account.tradeMode === 'REAL'
+        ? 'LIVE (HARD-LOCKED 🔒)'
+        : 'DEMO (LOCKED)'
+      : 'STANDBY / PAPER GATE';
 
   const positions = telemetry.allPositions || [];
 

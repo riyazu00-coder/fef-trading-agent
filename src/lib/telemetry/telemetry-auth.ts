@@ -73,6 +73,9 @@ export interface VerificationResult {
   error?: string;
 }
 
+const SAFE_ID_REGEX = /^[a-zA-Z0-9._:\-]{1,64}$/;
+const HEX_SHA256_REGEX = /^[0-9a-f]{64}$/i;
+
 export function verifyTelemetrySignature(
   secret: string,
   headers: TelemetryAuthHeaders,
@@ -81,8 +84,20 @@ export function verifyTelemetrySignature(
   rawBody: string | Buffer,
   nowMs: number = Date.now()
 ): VerificationResult {
+  if (!secret || typeof secret !== 'string' || secret.trim().length < 32) {
+    return { valid: false, status: 503, error: 'Telemetry signing secret is not securely configured' };
+  }
+
   if (headers.version !== TELEMETRY_SIGNATURE_VERSION) {
     return { valid: false, status: 401, error: 'Unsupported signature version' };
+  }
+
+  if (!SAFE_ID_REGEX.test(headers.deviceId) || !SAFE_ID_REGEX.test(headers.nonce)) {
+    return { valid: false, status: 400, error: 'Malformed deviceId or nonce header' };
+  }
+
+  if (!HEX_SHA256_REGEX.test(headers.signature)) {
+    return { valid: false, status: 401, error: 'Invalid HMAC signature format' };
   }
 
   // Validate timestamp numeric format
@@ -111,7 +126,7 @@ export function verifyTelemetrySignature(
     rawBody
   );
 
-  // Timing-safe constant-time comparison
+  // Timing-safe constant-time comparison (both guaranteed 32 bytes)
   const sigBuffer = Buffer.from(headers.signature, 'hex');
   const expectedBuffer = Buffer.from(expectedSig, 'hex');
 

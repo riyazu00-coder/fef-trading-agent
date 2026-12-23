@@ -81,7 +81,7 @@ async function main() {
   console.log('===============================================================\n');
 
   // 1. Duplicate Master check
-  const existingMaster = licenseService.getMasterAccount();
+  const existingMaster = await licenseService.getMasterAccount();
   if (existingMaster) {
     console.error('❌ ERROR: An active MASTER account already exists.');
     console.error(`   Identifier: ${existingMaster.username || existingMaster.email}`);
@@ -104,7 +104,7 @@ async function main() {
       continue;
     }
     const cleanUser = input.trim().toLowerCase();
-    if (licenseStore.getMemberByUsername(cleanUser)) {
+    if (await licenseStore.getMemberByUsername(cleanUser)) {
       console.log(`❌ Username '${cleanUser}' is already registered.`);
       continue;
     }
@@ -119,7 +119,7 @@ async function main() {
       console.log('❌ Please enter a valid email address.');
       continue;
     }
-    if (licenseStore.getMemberByEmail(cleanEmail)) {
+    if (await licenseStore.getMemberByEmail(cleanEmail)) {
       console.log(`❌ Email '${cleanEmail}' is already registered.`);
       continue;
     }
@@ -152,7 +152,7 @@ async function main() {
   }
 
   // 3. Create Master Account
-  const result = licenseService.createMasterAccount({
+  const result = await licenseService.createMasterAccount({
     name,
     username,
     email,

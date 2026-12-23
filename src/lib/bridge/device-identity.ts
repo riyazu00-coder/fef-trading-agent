@@ -2,6 +2,21 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import os from 'os';
+import {
+  detectWindowsHashedTerminalFilesDirs,
+  detectMt5FilesDirectories,
+  resolveMt5ProvisionTargetDirectories,
+  type Mt5FilesDiscoveryOptions,
+  type Mt5ProvisionTargetOptions,
+  type Mt5ProvisionTargetResult,
+} from './mt5-files-discovery';
+
+export {
+  detectWindowsHashedTerminalFilesDirs,
+  detectMt5FilesDirectories,
+  resolveMt5ProvisionTargetDirectories,
+};
+export type { Mt5FilesDiscoveryOptions, Mt5ProvisionTargetOptions, Mt5ProvisionTargetResult };
 
 export const RETIRED_UNIVERSAL_TOKEN = 'fef_local_bridge_token_v1';
 export const CREDENTIAL_VERSION = 1;
@@ -25,10 +40,12 @@ export interface TokenResolution {
 
 /**
  * Resolves the secure storage file path.
+ * Uses path.isAbsolute(homeDir) instead of fs.existsSync/statSync(homeDir)
+ * so Next.js @vercel/nft does not statically glob the entire user home directory on Windows.
  */
 export function getIdentityFilePath(): string {
   const homeDir = os.homedir();
-  if (homeDir && fs.existsSync(homeDir)) {
+  if (homeDir && path.isAbsolute(homeDir)) {
     const fefDir = path.join(homeDir, '.fef');
     return path.join(fefDir, 'device-identity.json');
   }
@@ -151,9 +168,14 @@ export function rotateDeviceIdentity(options: { customPath?: string } = {}): Dev
   return updatedIdentity;
 }
 
-export function resolveActiveBridgeToken(options: { customPath?: string } = {}): TokenResolution {
+export function resolveActiveBridgeToken(options: {
+  customPath?: string;
+  createIfMissing?: boolean;
+} = {}): TokenResolution {
+  const createIfMissing = options.createIfMissing !== false;
+
   const envToken = (process.env.FEF_BRIDGE_TOKEN || '').trim();
-  if (envToken && envToken !== RETIRED_UNIVERSAL_TOKEN) {
+  if (envToken && envToken.length >= 32 && envToken !== RETIRED_UNIVERSAL_TOKEN) {
     return { token: envToken, source: 'PROCESS_ENV' };
   }
 
@@ -164,7 +186,7 @@ export function resolveActiveBridgeToken(options: { customPath?: string } = {}):
       const match = content.match(/FEF_BRIDGE_TOKEN=["']?([^"'\r\n]+)["']?/);
       if (match) {
         const fileToken = match[1].trim();
-        if (fileToken && fileToken !== RETIRED_UNIVERSAL_TOKEN) {
+        if (fileToken && fileToken.length >= 32 && fileToken !== RETIRED_UNIVERSAL_TOKEN) {
           return { token: fileToken, source: 'ENV_LOCAL' };
         }
       }
@@ -173,8 +195,33 @@ export function resolveActiveBridgeToken(options: { customPath?: string } = {}):
     }
   }
 
+  if (!createIfMissing) {
+    const candidatePaths = options.customPath
+      ? [options.customPath]
+      : [getIdentityFilePath(), path.resolve(process.cwd(), '.bridge-runtime', 'device-identity.json')];
+
+    for (const filePath of candidatePaths) {
+      if (!fs.existsSync(filePath)) continue;
+      try {
+        const identity = JSON.parse(fs.readFileSync(filePath, 'utf8')) as DeviceIdentity;
+        if (
+          identity &&
+          typeof identity.bridgeToken === 'string' &&
+          identity.bridgeToken.trim().length >= 32 &&
+          identity.bridgeToken.trim() !== RETIRED_UNIVERSAL_TOKEN
+        ) {
+          return { token: identity.bridgeToken.trim(), source: 'DEVICE_IDENTITY', identity };
+        }
+      } catch {
+        // Ignore corrupt file
+      }
+    }
+
+    return { token: null, source: 'UNCONFIGURED' };
+  }
+
   const identity = loadOrCreateDeviceIdentity(options);
-  if (identity && identity.bridgeToken && identity.bridgeToken !== RETIRED_UNIVERSAL_TOKEN) {
+  if (identity && identity.bridgeToken && identity.bridgeToken.length >= 32 && identity.bridgeToken !== RETIRED_UNIVERSAL_TOKEN) {
     return { token: identity.bridgeToken, source: 'DEVICE_IDENTITY', identity };
   }
 
@@ -182,59 +229,20 @@ export function resolveActiveBridgeToken(options: { customPath?: string } = {}):
 }
 
 /**
- * Detects known MetaTrader 5 MQL5/Files directories on the host workstation.
- */
-export function detectMt5FilesDirectories(): string[] {
-  const dirs: string[] = [];
-  const home = os.homedir();
-
-  // 1. macOS Wine prefix standard installation path
-  const macWineFiles = path.join(
-    home,
-    'Library/Application Support/net.metaquotes.wine.metatrader5/drive_c/Program Files/MetaTrader 5/MQL5/Files'
-  );
-  if (fs.existsSync(macWineFiles)) {
-    dirs.push(macWineFiles);
-  }
-
-  // 2. macOS Wine Common Files path
-  const macWineCommonFiles = path.join(
-    home,
-    'Library/Application Support/net.metaquotes.wine.metatrader5/drive_c/users/user/AppData/Roaming/MetaQuotes/Terminal/Common/Files'
-  );
-  if (fs.existsSync(macWineCommonFiles)) {
-    dirs.push(macWineCommonFiles);
-  }
-
-  // 3. Native Windows standard paths
-  if (process.platform === 'win32') {
-    const winProgFiles = 'C:\\Program Files\\MetaTrader 5\\MQL5\\Files';
-    if (fs.existsSync(winProgFiles)) {
-      dirs.push(winProgFiles);
-    }
-    const appData = process.env.APPDATA;
-    if (appData) {
-      const winCommon = path.join(appData, 'MetaQuotes\\Terminal\\Common\\Files');
-      if (fs.existsSync(winCommon)) {
-        dirs.push(winCommon);
-      }
-    }
-  }
-
-  return dirs;
-}
-
-/**
  * Atomically provisions the active device credential into the MT5 sandbox MQL5/Files area.
+ * Reuses the shared mt5-files-discovery module to stay aligned with scripts/fef-device-identity.js.
  */
-export function provisionMt5SandboxCredential(options: {
-  targetDirectory?: string;
+export function provisionMt5SandboxCredential(options: Mt5ProvisionTargetOptions & {
   customPath?: string;
-} = {}): { provisioned: boolean; paths: string[]; error?: string } {
-  const resolution = resolveActiveBridgeToken(options);
+  createIfMissing?: boolean;
+} = {}): { provisioned: boolean; paths: string[]; error?: string; candidates?: string[] } {
+  const resolution = resolveActiveBridgeToken({
+    customPath: options.customPath,
+    createIfMissing: options.createIfMissing !== false,
+  });
   const token = (resolution.token || '').trim();
 
-  if (!token || token === RETIRED_UNIVERSAL_TOKEN) {
+  if (!token || token.length < 32 || token === RETIRED_UNIVERSAL_TOKEN) {
     return {
       provisioned: false,
       paths: [],
@@ -242,18 +250,26 @@ export function provisionMt5SandboxCredential(options: {
     };
   }
 
-  const targetDirs = options.targetDirectory ? [options.targetDirectory] : detectMt5FilesDirectories();
-  if (targetDirs.length === 0) {
+  const targetResolution = resolveMt5ProvisionTargetDirectories({
+    targetDirectory: options.targetDirectory,
+    terminalId: options.terminalId,
+    platform: options.platform,
+    appData: options.appData,
+    homeDir: options.homeDir,
+  });
+
+  if (!targetResolution.ok || targetResolution.targetDirs.length === 0) {
     return {
       provisioned: false,
       paths: [],
-      error: 'NO_MT5_FILES_FOUND: Could not detect any MQL5/Files directory.',
+      ...(targetResolution.candidates ? { candidates: targetResolution.candidates } : {}),
+      error: targetResolution.error || 'NO_MT5_FILES_FOUND: Could not detect any MQL5/Files directory.',
     };
   }
 
   const writtenPaths: string[] = [];
 
-  for (const filesDir of targetDirs) {
+  for (const filesDir of targetResolution.targetDirs) {
     try {
       const fefSubdir = path.join(filesDir, 'fef');
       ensureSecureDirectory(fefSubdir);

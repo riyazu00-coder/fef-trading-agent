@@ -2,8 +2,7 @@ import crypto from 'crypto';
 import os from 'os';
 import { execSync } from 'child_process';
 import { DeviceIdentity } from './license-types';
-
-const FINGERPRINT_SALT = process.env.FEF_DEVICE_SALT || 'FEF_CORTEX_STABLE_DEVICE_SALT_V1';
+import { requireStrongSecret } from '../security/env-secrets';
 
 /**
  * Extract a stable machine identifier suitable for macOS first.
@@ -72,10 +71,11 @@ function getRawMachineId(): string {
  * Normalizes input, mixes with internal salt, and applies SHA-256.
  */
 export function getDeviceIdentity(): DeviceIdentity {
+  const fingerprintSalt = requireStrongSecret('FEF_DEVICE_SALT', { minLength: 16 });
   const rawId = getRawMachineId();
   const normalized = rawId.trim().toUpperCase();
 
-  const hmac = crypto.createHmac('sha256', FINGERPRINT_SALT);
+  const hmac = crypto.createHmac('sha256', fingerprintSalt);
   hmac.update(`DEVICE:${os.platform()}:${normalized}`);
   const fingerprint = hmac.digest('hex');
 

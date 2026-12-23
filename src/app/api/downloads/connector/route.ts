@@ -52,31 +52,18 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const member = licenseService.getMemberById(verification.memberId);
-    const isMaster = verification.role === 'MASTER' || member?.role === 'MASTER';
+    const member = await licenseService.getMemberById(verification.memberId);
 
-    // Strict security gate: Non-master accounts MUST exist in authoritative store and be ACTIVE
-    if (!isMaster) {
-      if (!member || member.status !== 'ACTIVE') {
-        return NextResponse.json(
-          {
-            error: 'MEMBER_NOT_AUTHORIZED',
-            message: 'Member account is inactive or suspended. Access denied.',
-          },
-          { status: 403 }
-        );
-      }
-    } else {
-      // For Master, if a profile record is indexed, verify it is not explicitly suspended
-      if (member && member.status === 'SUSPENDED') {
-        return NextResponse.json(
-          {
-            error: 'MEMBER_NOT_AUTHORIZED',
-            message: 'Master account is suspended. Access denied.',
-          },
-          { status: 403 }
-        );
-      }
+    // Strict security gate: ALL accounts (including MASTER) MUST exist in authoritative store and be ACTIVE.
+    // A missing stored member can NEVER pass via cookie role claim alone.
+    if (!member || member.status !== 'ACTIVE') {
+      return NextResponse.json(
+        {
+          error: 'MEMBER_NOT_AUTHORIZED',
+          message: 'Member account is missing, inactive, or suspended. Access denied.',
+        },
+        { status: 403 }
+      );
     }
 
     // 2. Validate binary on disk strictly against release manifest

@@ -3,17 +3,20 @@ import { mt5HttpClient } from '@/lib/bridge/mt5-http-client';
 import { mt5BridgeClient } from '@/lib/bridge/mt5-client';
 import { executionBridgeV2Client } from '@/lib/bridge/execution-bridge-v2-client';
 import { BridgeCommand, RESTRICTED_EXECUTION_COMMANDS } from '@/lib/bridge/mt5-bridge-protocol';
+import { HEARTBEAT_FRESH_THRESHOLD_MS, HEARTBEAT_EXPIRED_THRESHOLD_MS } from '@/lib/bridge/connectivity-policy';
 import { symbolDirectory } from '@/lib/bridge/symbol-mapper';
 import { evaluateMarketSession } from '@/lib/session/market-session-engine';
 import { validateTradeProtection, reanchorProtectionLevels } from '@/lib/execution/trade-protection-validator';
-import { calculateAutomaticStopLoss } from '@/lib/execution/auto-stop-loss-policy';
 import {
   CANONICAL_EXECUTION_MODE,
   READ_ONLY_EXECUTION_ERROR,
+  isMt5OrderTransportAllowed,
+  evaluateServerRiskGuardian,
   validateAccountExecutionMode,
   validateLicensedExecution,
   EXECUTION_GATE_ERRORS,
 } from '@/lib/execution/execution-policy';
+import { getInstrumentContractSpec } from '@/lib/calculator/position-size-calculator';
 import { clientLicenseController } from '@/lib/licensing/client-license-controller';
 import { verifySessionToken } from '@/lib/licensing/member-session-token';
 
@@ -86,15 +89,66 @@ async function fetchRemoteRelayTelemetry(): Promise<any> {
     if (!res.ok || !data || !data.success) {
       return null;
     }
+    const relayConnected = Boolean(data.connected === true);
+    const reportedTerminalConnected = data.terminalConnected === true;
+    const rawHeartbeatAge = data.heartbeatAgeMs;
+    const heartbeatAgeMs =
+      typeof rawHeartbeatAge === 'number' && Number.isFinite(rawHeartbeatAge) && rawHeartbeatAge >= 0
+        ? rawHeartbeatAge
+        : null;
+    const eaHeartbeatFresh = heartbeatAgeMs !== null && heartbeatAgeMs <= HEARTBEAT_EXPIRED_THRESHOLD_MS;
+    const terminalConnected = Boolean(relayConnected && reportedTerminalConnected && eaHeartbeatFresh);
+    const mt5Connected = terminalConnected;
+
+    const quotesObj = data.quotes && typeof data.quotes === 'object' ? data.quotes : {};
+    const nowMs = Date.now();
+    const liveQuotesAvailable = mt5Connected && Object.values(quotesObj).some((q: any) => {
+      if (!q || typeof q !== 'object') return false;
+      const bid = Number(q.bid);
+      const ask = Number(q.ask);
+      if (!(bid > 0 && ask > 0)) return false;
+      if (q.isStale === true || q.freshness === 'STALE' || q.freshness === 'SESSION_CLOSED') return false;
+      const qTs = Number(q.timestamp || (q.time ? Date.parse(q.time) : 0));
+      if (qTs > 0 && Number.isFinite(qTs) && (nowMs - qTs) > 30_000) return false;
+      return true;
+    });
+
+    let state: string;
+    let diagnosticReason: string;
+    if (!relayConnected) {
+      state = 'MT5_OFFLINE';
+      diagnosticReason = 'REMOTE_RELAY_OFFLINE';
+    } else if (!reportedTerminalConnected) {
+      state = 'TERMINAL_DISCONNECTED';
+      diagnosticReason = 'MT5_TERMINAL_DISCONNECTED';
+    } else if (heartbeatAgeMs === null) {
+      state = 'STALE';
+      diagnosticReason = 'HEARTBEAT_AGE_MISSING';
+    } else if (!eaHeartbeatFresh) {
+      state = 'STALE';
+      diagnosticReason = 'EA_HEARTBEAT_STALE';
+    } else if (heartbeatAgeMs > HEARTBEAT_FRESH_THRESHOLD_MS) {
+      state = 'CONNECTED_DEGRADED';
+      diagnosticReason = 'EA_HEARTBEAT_AGING';
+    } else {
+      state = 'CONNECTED_READ_ONLY';
+      diagnosticReason = liveQuotesAvailable ? 'LIVE_TELEMETRY_ACTIVE' : 'CONNECTED_NO_LIVE_QUOTES';
+    }
+
     return {
       success: true,
       transport: 'REMOTE_RELAY',
-      localBridge: data.connected ? 'ONLINE' : 'OFFLINE',
-      mt5Connected: Boolean(data.terminalConnected && data.connected),
-      state: data.connected ? 'CONNECTED_DEMO_EXECUTION' : 'MT5_OFFLINE',
-      mode: 'DEMO_EXECUTION',
-      operatingMode: 'DEMO_EXECUTION',
-      heartbeatAgeMs: data.heartbeatAgeMs,
+      localBridge: relayConnected ? 'ONLINE' : 'OFFLINE',
+      bridgeReachable: relayConnected,
+      terminalConnected,
+      eaHeartbeatFresh,
+      liveQuotesAvailable,
+      diagnosticReason,
+      mt5Connected,
+      state,
+      mode: CANONICAL_EXECUTION_MODE,
+      operatingMode: CANONICAL_EXECUTION_MODE,
+      heartbeatAgeMs,
       broker: data.broker,
       server: data.server,
       balance: data.balance ?? data.account?.balance,
@@ -108,16 +162,17 @@ async function fetchRemoteRelayTelemetry(): Promise<any> {
         freeMargin: Number(data.account?.freeMargin ?? data.freeMargin ?? 0),
         margin: Number(data.account?.margin ?? data.margin ?? 0),
         tradeMode: data.account?.tradeMode || data.tradeMode || 'DEMO',
-        operatingMode: 'DEMO_EXECUTION',
+        operatingMode: CANONICAL_EXECUTION_MODE,
       },
       terminal: {
         broker: data.broker,
         server: data.server,
-        connected: Boolean(data.terminalConnected),
-        operatingMode: 'DEMO_EXECUTION',
+        connected: terminalConnected,
+        terminalConnected,
+        operatingMode: CANONICAL_EXECUTION_MODE,
       },
-      quotes: data.quotes || {},
-      symbols: Array.isArray(data.symbols) && data.symbols.length > 0 ? data.symbols : Object.keys(data.quotes || {}),
+      quotes: quotesObj,
+      symbols: Array.isArray(data.symbols) && data.symbols.length > 0 ? data.symbols : Object.keys(quotesObj),
       positions: Array.isArray(data.positions) ? data.positions : [],
       pendingOrders: Array.isArray(data.pendingOrders) ? data.pendingOrders : [],
       sessions: data.sessions || {},
@@ -271,9 +326,15 @@ export async function GET(req: NextRequest) {
   if (isProd) {
     status = await fetchRemoteRelayTelemetry();
     isV1Online = Boolean(status && status.localBridge === 'ONLINE');
-    if (!status || status.state === 'MT5_OFFLINE' || status.localBridge === 'OFFLINE') {
+    if (
+      !status ||
+      status.state === 'MT5_OFFLINE' ||
+      status.state === 'STALE' ||
+      status.state === 'TERMINAL_DISCONNECTED' ||
+      status.localBridge === 'OFFLINE'
+    ) {
       const cloudStatus = await mt5HttpClient.getStatus();
-      if (cloudStatus && (cloudStatus.localBridge === 'ONLINE' || cloudStatus.mt5Connected || Object.keys(cloudStatus.quotes || {}).length > 0)) {
+      if (cloudStatus && (cloudStatus.mt5Connected || (cloudStatus.localBridge === 'ONLINE' && cloudStatus.eaHeartbeatFresh))) {
         status = {
           ...cloudStatus,
           transport: 'OUTBOUND_TELEMETRY_INGRESS',
@@ -568,7 +629,19 @@ export async function POST(req: NextRequest) {
 
     const command = (rawAction || 'PLACE_ORDER').toUpperCase() as BridgeCommand;
 
-    // MT5 Execution Gateway: Mutating commands are dispatched to connected MT5 terminal
+    // MT5 Execution Gateway: Canonical GLOBAL_READ_ONLY_LOCK enforced at top level for all mutating commands.
+    if (RESTRICTED_EXECUTION_COMMANDS.has(command) && !isMt5OrderTransportAllowed()) {
+      return NextResponse.json(
+        {
+          success: false,
+          state: 'REJECTED',
+          operatingMode: CANONICAL_EXECUTION_MODE,
+          error: READ_ONLY_EXECUTION_ERROR,
+        },
+        { status: 403 }
+      );
+    }
+
     if (command === 'PLACE_ORDER') {
       const targetSym = symbol || params?.canonicalSymbol || params?.brokerSymbol || 'XAUUSD';
       const session = evaluateMarketSession(targetSym, new Date());
@@ -602,7 +675,7 @@ export async function POST(req: NextRequest) {
       let bridgeStatus: any = null;
       if (isProductionExecutionTransport()) {
         bridgeStatus = await fetchRemoteRelayTelemetry();
-        if (!bridgeStatus || (!bridgeStatus.mt5Connected && bridgeStatus.localBridge !== 'ONLINE')) {
+        if (!bridgeStatus || !bridgeStatus.mt5Connected) {
           return NextResponse.json(
             {
               success: false,
@@ -630,7 +703,7 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        if (!bridgeStatus || (!bridgeStatus.mt5Connected && bridgeStatus.localBridge !== 'ONLINE')) {
+        if (!bridgeStatus || !bridgeStatus.mt5Connected) {
           return NextResponse.json(
             {
               success: false,
@@ -674,13 +747,12 @@ export async function POST(req: NextRequest) {
       const isMasterSession = Boolean(authSession.valid && authSession.role === 'MASTER');
       const isMemberSession = Boolean(authSession.valid && (authSession.role === 'MEMBER' || authSession.role === 'MASTER'));
 
-      // 3. Authoritative Account Trade Mode Gate (DEMO / REAL ONLY)
-      const reportedTradeMode = bridgeStatus.account?.tradeMode ?? params?.tradeMode ?? null;
+      // 3. Authoritative Account Trade Mode Gate (NEVER trust caller-supplied tradeMode)
+      const reportedTradeMode = bridgeStatus.account?.tradeMode ?? null;
       const realConfirmed = Boolean(params && (params.realConfirmed === true || params.realTradeAcknowledgement === true));
-      const isVerifiedDemoAccount = bridgeStatus?.account?.tradeMode === 'DEMO' && (reportedTradeMode === 'DEMO' || params?.tradeMode === 'DEMO');
 
-      // Require authenticated session for execution (unless connected to verified local DEMO account)
-      if (!isMemberSession && !isVerifiedDemoAccount) {
+      // Require authenticated Member or Master session — NO demo-account bypass permitted.
+      if (!isMemberSession) {
         return NextResponse.json(
           {
             success: false,
@@ -694,9 +766,9 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const licenseEval = isMasterSession || isVerifiedDemoAccount
-        ? { valid: true, status: 'ACTIVE' as const, code: 'MASTER_BYPASS', message: 'Master owner authenticated or local demo verified' }
-        : clientLicenseController.evaluateClientLicense();
+      const licenseEval = isMasterSession
+        ? { valid: true, status: 'ACTIVE' as const, code: 'MASTER_BYPASS', message: 'Master owner authenticated' }
+        : await clientLicenseController.evaluateClientLicense();
 
       if (!licenseEval.valid) {
         return NextResponse.json(
@@ -732,55 +804,52 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      try {
+      // Quote freshness verification (FAIL-CLOSED: never swallow errors)
+      const brokerSym = params?.brokerSymbol || targetSym;
+      const quote = bridgeStatus?.quotes
+        ? (bridgeStatus.quotes[targetSym] || bridgeStatus.quotes[brokerSym] || null)
+        : null;
+      if (!quote) {
+        return NextResponse.json(
+          {
+            success: false,
+            state: 'REJECTED',
+            error: {
+              code: 'QUOTE_UNAVAILABLE',
+              message: `Execution rejected: Broker quote for ${targetSym} is UNAVAILABLE.`
+            }
+          },
+          { status: 403 }
+        );
+      }
+      if (quote.freshness === 'SESSION_CLOSED') {
+        return NextResponse.json(
+          {
+            success: false,
+            state: 'REJECTED',
+            error: {
+              code: 'SESSION_CLOSED',
+              message: `Execution rejected: Market session for ${targetSym} is closed.`
+            }
+          },
+          { status: 403 }
+        );
+      }
+      if (quote.freshness === 'STALE' || quote.isStale) {
+        return NextResponse.json(
+          {
+            success: false,
+            state: 'REJECTED',
+            error: {
+              code: 'STALE_QUOTE',
+              message: `Execution rejected: Broker quote for ${targetSym} is STALE.`
+            }
+          },
+          { status: 403 }
+        );
+      }
 
-        // Quote freshness verification
-        if (bridgeStatus?.quotes) {
-          const brokerSym = params?.brokerSymbol || targetSym;
-          const quote = bridgeStatus.quotes[targetSym] || bridgeStatus.quotes[brokerSym];
-          if (!quote) {
-            return NextResponse.json(
-              {
-                success: false,
-                state: 'REJECTED',
-                error: {
-                  code: 'QUOTE_UNAVAILABLE',
-                  message: `Execution rejected: Broker quote for ${targetSym} is UNAVAILABLE.`
-                }
-              },
-              { status: 403 }
-            );
-          }
-          if (quote.freshness === 'SESSION_CLOSED') {
-            return NextResponse.json(
-              {
-                success: false,
-                state: 'REJECTED',
-                error: {
-                  code: 'SESSION_CLOSED',
-                  message: `Execution rejected: Market session for ${targetSym} is closed.`
-                }
-              },
-              { status: 403 }
-            );
-          }
-          if (quote.freshness === 'STALE' || quote.isStale) {
-            return NextResponse.json(
-              {
-                success: false,
-                state: 'REJECTED',
-                error: {
-                  code: 'STALE_QUOTE',
-                  message: `Execution rejected: Broker quote for ${targetSym} is STALE.`
-                }
-              },
-              { status: 403 }
-            );
-          }
-        }
-      } catch {}
-
-      // Mandatory Trade Protection Revalidation (Phase 2B.3)
+      // Mandatory Trade Protection Revalidation (Phase 2B.3 — NO silent SL overwrites)
       const isEngineeringDemo = Boolean(
         params?.testType === 'ENGINEERING_DEMO_TEST' ||
         params?.comment === 'FEF V1 DEMO ACCEPTANCE' ||
@@ -788,8 +857,7 @@ export async function POST(req: NextRequest) {
       );
 
       const orderDirection = String(params?.direction || params?.orderType || 'BUY').toUpperCase() as 'BUY' | 'SELL';
-      const quote = bridgeStatus?.quotes ? (bridgeStatus.quotes[targetSym] || bridgeStatus.quotes[params?.brokerSymbol || targetSym]) : null;
-      let entryPriceToValidate = Number(params?.price) || (quote ? (orderDirection === 'BUY' ? quote.ask : quote.bid) : 0);
+      let entryPriceToValidate = Number(params?.price) || (orderDirection === 'BUY' ? Number(quote.ask) : Number(quote.bid));
 
       if (!isEngineeringDemo) {
         let slToValidate = Number(params?.sl ?? params?.stopLoss ?? 0);
@@ -797,21 +865,45 @@ export async function POST(req: NextRequest) {
         let tp2ToValidate = params?.tp2 != null ? Number(params.tp2) : undefined;
         let tp3ToValidate = params?.tp3 != null ? Number(params.tp3) : undefined;
 
-        // Enforce Central Asset-Aware Auto SL Policy if SL is missing or for Gold mandatory 50-pip rule
-        if (slToValidate <= 0 || targetSym.toUpperCase() === 'XAUUSD') {
-          const autoSl = calculateAutomaticStopLoss({
-            symbol: targetSym,
-            side: orderDirection,
-            executionPrice: entryPriceToValidate,
-            brokerSpec: quote ? {
-              digits: quote.digits,
-              point: quote.point,
-              stopsLevel: quote.stopsLevel,
-              freezeLevel: quote.freezeLevel,
-            } : null,
-          });
-          slToValidate = autoSl.stopLossPrice;
-          if (params) params.sl = slToValidate;
+        // Fail-closed: NEVER silently overwrite or fabricate Stop Loss (including XAUUSD).
+        if (!Number.isFinite(slToValidate) || slToValidate <= 0) {
+          return NextResponse.json(
+            {
+              success: false,
+              state: 'REJECTED',
+              error: {
+                code: 'MISSING_SL',
+                message: `Mandatory Protection Gate: Explicit positive Stop Loss (SL) is required for ${targetSym}. Silent SL substitution is disabled.`,
+              }
+            },
+            { status: 400 }
+          );
+        }
+
+        // Server-side Risk Guardian: account pinning, 0.50% max risk, -2.0% drawdown cap
+        const specInfo = bridgeStatus?.specsBySymbol?.[brokerSym] || bridgeStatus?.specsBySymbol?.[targetSym] || getInstrumentContractSpec(targetSym);
+        const riskCheck = evaluateServerRiskGuardian({
+          account: {
+            broker: bridgeStatus.account?.broker || bridgeStatus.terminal?.broker,
+            server: bridgeStatus.account?.server || bridgeStatus.terminal?.server,
+            maskedLogin: bridgeStatus.account?.maskedLogin || bridgeStatus.terminal?.accountLogin,
+            equity: Number(bridgeStatus.account?.equity),
+            balance: Number(bridgeStatus.account?.balance),
+          },
+          volume: Number(params?.volume ?? params?.lots ?? 0),
+          entryPrice: entryPriceToValidate,
+          slPrice: slToValidate,
+          contractSize: Number(specInfo?.contractSize),
+        });
+        if (!riskCheck.allowed) {
+          return NextResponse.json(
+            {
+              success: false,
+              state: 'REJECTED',
+              error: riskCheck.error,
+            },
+            { status: 403 }
+          );
         }
 
         // If planned reference price is provided and live quote shifted, re-anchor dynamically
@@ -879,6 +971,7 @@ export async function POST(req: NextRequest) {
           tp2: tp2ToValidate,
           tp3: tp3ToValidate,
           brokerQuote: quote,
+          requireBrokerQuote: true,
           maxQuoteAgeMs: 15000,
           symbolSpec: quote ? {
             point: quote.point,
@@ -904,8 +997,6 @@ export async function POST(req: NextRequest) {
       }
 
       if (params) {
-        params.allowOrderDispatch = true;
-        params.orderTransportEnabled = true;
         if (params.tp1 != null && params.tp == null) params.tp = params.tp1;
         if (params.tp != null && params.tp1 == null) params.tp1 = params.tp;
         if (params.takeProfit != null && params.tp == null) params.tp = params.takeProfit;
@@ -936,8 +1027,6 @@ export async function POST(req: NextRequest) {
     }
 
     if (params) {
-      params.allowOrderDispatch = true;
-      params.orderTransportEnabled = true;
       if (params.tp1 != null && params.tp == null) params.tp = params.tp1;
       if (params.tp != null && params.tp1 == null) params.tp1 = params.tp;
       if (params.takeProfit != null && params.tp == null) params.tp = params.takeProfit;
