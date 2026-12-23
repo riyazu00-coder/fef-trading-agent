@@ -441,9 +441,9 @@ export const MarketOverviewCard: React.FC = () => {
       {/* Compact Wave Header & Dynamic Sparkline */}
       <div className="space-y-1 pt-0.5">
         <div className="flex items-center justify-between">
-          <span className="text-[7.5px] font-bold text-cyan-300 uppercase tracking-wider flex items-center space-x-1 font-mono">
+          <span className="text-[7.5px] font-bold text-cyan-300 uppercase tracking-wider flex items-center space-x-1 font-mono" title="Directional swing structure indicator from analyzeMarketStructure() — not a literal OHLC price plot">
             <span>📉</span>
-            <span>COMPACT WAVE • {waveConfig.label}</span>
+            <span>STRUCTURE WAVE • {waveConfig.label} • NOT OHLC</span>
           </span>
           <span className={`text-[8px] font-mono font-bold flex items-center space-x-1 ${waveConfig.colorClass}`}>
             <span>{waveConfig.arrow}</span>
