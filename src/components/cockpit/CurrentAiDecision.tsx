@@ -52,7 +52,15 @@ export const CurrentAiDecision: React.FC = () => {
     : 'Trade setup review (planning only while execution transport is locked).';
   let supportingText: string | null = isReadOnlyLocked ? 'READ ONLY — Planning only • Order execution disabled' : null;
 
-  if (!isAuthenticated && !isMaster && isActionable) {
+  if (isReadOnlyLocked) {
+    buttonLabel = 'READ ONLY — ORDER EXECUTION BLOCKED';
+    buttonIcon = '🔒';
+    buttonStyle = 'bg-gray-900/80 text-amber-300 border-amber-500/30 cursor-not-allowed opacity-90';
+    buttonTitle = 'READ ONLY — ORDER EXECUTION BLOCKED. Planning only.';
+    supportingText = isMarketClosed
+      ? 'READ ONLY — Execution disabled • Market session currently closed'
+      : 'READ ONLY — Planning only • Order execution disabled';
+  } else if (!isAuthenticated && !isMaster && isActionable) {
     buttonLabel = 'MEMBER ACCESS REQUIRED';
     buttonIcon = '🔒';
     buttonStyle = 'bg-cyan-950/70 text-cyan-300 border-cyan-500/40 hover:border-cyan-400 cursor-pointer shadow-[0_0_12px_rgba(34,211,238,0.2)]';

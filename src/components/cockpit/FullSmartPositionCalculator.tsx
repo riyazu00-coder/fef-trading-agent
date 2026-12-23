@@ -583,12 +583,12 @@ export const FullSmartPositionCalculator: React.FC<FullSmartPositionCalculatorPr
       return { label: 'RESTRICTED', color: 'bg-rose-950/70 text-rose-300 border-rose-500/40' };
     }
     if (riskPct <= 0.50) {
-      return { label: 'LOW RISK', color: 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40' };
+      return { label: 'SIZING: LOW', color: 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40' };
     }
     if (riskPct <= 1.00) {
-      return { label: 'MEDIUM RISK', color: 'bg-amber-950/70 text-amber-300 border-amber-500/40' };
+      return { label: 'SIZING: MEDIUM', color: 'bg-amber-950/70 text-amber-300 border-amber-500/40' };
     }
-    return { label: 'HIGH RISK', color: 'bg-rose-950/70 text-rose-300 border-rose-500/40' };
+    return { label: 'SIZING: HIGH', color: 'bg-rose-950/70 text-rose-300 border-rose-500/40' };
   }, [calcResult.isRiskCappedByGuardian, riskPct]);
 
   // Quick preset arrays
@@ -1388,7 +1388,7 @@ export const FullSmartPositionCalculator: React.FC<FullSmartPositionCalculatorPr
                     <span className={isMarketOpen ? 'text-emerald-400' : 'text-amber-400'}>
                       {isMarketOpen ? '✓' : '⚠️'}
                     </span>
-                    <span>Session: {isMarketOpen ? 'ACTIVE & EXECUTABLE' : 'MARKET CLOSED'}</span>
+                    <span>Session: {isMarketOpen ? 'OPEN (READ ONLY)' : 'CLOSED'}</span>
                   </div>
                   <div className="flex items-center space-x-1.5">
                     <span className={isExecutionTransportReady ? 'text-emerald-400' : 'text-rose-400'}>
