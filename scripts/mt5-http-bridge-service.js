@@ -860,8 +860,34 @@ async function handleHttpRequest(req, res) {
     for (const q of quoteList) {
       if (q && (q.canonicalSymbol || q.brokerSymbol)) {
         const canonical = q.canonicalSymbol || q.brokerSymbol;
-        const qTimestamp = q.timestamp || (q.time ? new Date(q.time).getTime() : now);
-        const evalResult = evaluateQuoteFreshness(canonical, { ...q, timestamp: qTimestamp }, now);
+        const prev = bridgeState.quotes[canonical];
+        const bidNum = Number(q.bid || 0);
+        const askNum = Number(q.ask || 0);
+
+        // Preserve real broker tick timestamp strictly; NEVER substitute poll/receipt time (`now`).
+        const parsedTs = Number(
+          q.quoteTimestamp || q.timestamp || (q.time ? Date.parse(q.time) : 0)
+        );
+        const isIncomingTsValid =
+          Number.isFinite(parsedTs) && parsedTs > 0 && parsedTs <= now + 60000;
+        const samePriceAsPrev =
+          prev &&
+          Number(prev.bid) === bidNum &&
+          Number(prev.ask) === askNum &&
+          Number.isFinite(prev.timestamp) &&
+          prev.timestamp > 0;
+        const qTimestamp = isIncomingTsValid
+          ? parsedTs
+          : samePriceAsPrev
+            ? prev.timestamp
+            : 0;
+        const receivedAtIso = new Date(now).toISOString();
+
+        const evalResult = evaluateQuoteFreshness(
+          canonical,
+          { ...q, timestamp: qTimestamp > 0 ? qTimestamp : 0 },
+          now
+        );
         if (Number.isFinite(evalResult.ageMs) && evalResult.ageMs > maxQuoteAgeMs) {
           maxQuoteAgeMs = evalResult.ageMs;
         }
@@ -870,13 +896,15 @@ async function handleHttpRequest(req, res) {
         const storedQuote = {
           canonicalSymbol: canonical,
           brokerSymbol: q.brokerSymbol || canonical,
-          bid: Number(q.bid || 0),
-          ask: Number(q.ask || 0),
+          bid: bidNum,
+          ask: askNum,
           spread: Number(q.spread || 0),
           digits: Number(q.digits || 2),
           point: Number(q.point || 0.01),
-          time: q.time || new Date(qTimestamp).toISOString(),
+          time: qTimestamp > 0 ? (q.time || new Date(qTimestamp).toISOString()) : null,
           timestamp: qTimestamp,
+          quoteTimestamp: qTimestamp > 0 ? qTimestamp : null,
+          receivedAt: receivedAtIso,
           freshness: evalResult.freshness,
           isStale: evalResult.isStale,
           ageMs: evalResult.ageMs,

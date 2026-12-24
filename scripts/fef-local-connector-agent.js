@@ -668,14 +668,19 @@ async function persistLocalTelemetryCycle() {
       if (CANONICAL_SYMBOLS.includes(canonical) && !seenCanonical.has(canonical) && q && typeof q === 'object') {
         const bid = Number(q.bid);
         const ask = Number(q.ask);
-        if (bid > 0 && ask >= bid) {
+        const rawTs = Number(
+          q.quoteTimestamp || q.timestamp || (q.time ? Date.parse(q.time) : 0)
+        );
+        const hasValidBrokerTs =
+          Number.isFinite(rawTs) && rawTs > 0 && rawTs <= Date.now() + 60000;
+        if (bid > 0 && ask >= bid && hasValidBrokerTs) {
           seenCanonical.add(canonical);
           quotesList.push({
             symbol: canonical,
             bid,
             ask,
             spread: Number(q.spread) || Math.round((ask - bid) * 10000),
-            timestamp: Number(q.quoteTimestamp) || Date.now(),
+            timestamp: rawTs,
           });
         }
       }
