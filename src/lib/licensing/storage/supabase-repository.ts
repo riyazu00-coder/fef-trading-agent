@@ -124,6 +124,29 @@ function mapAuditRow(row: any): LicenseAuditEntry {
  * - ZERO dual-write behavior.
  * - Uses atomic row-locked PostgreSQL RPC functions for lifecycle mutations.
  */
+function formatSanitizedReadError(error: unknown, httpStatus?: unknown): string {
+  const errObj =
+    error && typeof error === 'object' ? (error as { code?: unknown; status?: unknown }) : {};
+  const rawCode = typeof errObj.code === 'string' ? errObj.code.trim().toUpperCase() : '';
+  const safeCode = /^[A-Z0-9_]{2,32}$/.test(rawCode) ? rawCode : 'UNSPECIFIED';
+
+  const statusCandidate =
+    typeof httpStatus === 'number'
+      ? httpStatus
+      : typeof errObj.status === 'number'
+        ? errObj.status
+        : null;
+  const safeStatus =
+    statusCandidate !== null &&
+    Number.isInteger(statusCandidate) &&
+    statusCandidate >= 100 &&
+    statusCandidate <= 599
+      ? `_HTTP_${statusCandidate}`
+      : '';
+
+  return `DB_READ_ERROR_${safeCode}${safeStatus}`;
+}
+
 export class SupabaseLicenseRepository implements LicenseRepository {
   public readonly mode = 'supabase' as const;
   private client: SupabaseClient;
@@ -347,24 +370,24 @@ export class SupabaseLicenseRepository implements LicenseRepository {
   }
 
   public async getMemberById(memberId: string): Promise<MemberRecord | null> {
-    const { data, error } = await this.client.from('fef_members').select('*').eq('id', memberId).maybeSingle();
-    if (error) throw new Error(`DB_READ_ERROR: ${error.message}`);
+    const { data, error, status } = await this.client.from('fef_members').select('*').eq('id', memberId).maybeSingle();
+    if (error) throw new Error(formatSanitizedReadError(error, status));
     return data ? mapMemberRow(data) : null;
   }
 
   public async getMemberByEmail(email: string): Promise<MemberRecord | null> {
     const clean = email.trim().toLowerCase();
     if (!clean) return null;
-    const { data, error } = await this.client.from('fef_members').select('*').eq('email', clean).maybeSingle();
-    if (error) throw new Error(`DB_READ_ERROR: ${error.message}`);
+    const { data, error, status } = await this.client.from('fef_members').select('*').eq('email', clean).maybeSingle();
+    if (error) throw new Error(formatSanitizedReadError(error, status));
     return data ? mapMemberRow(data) : null;
   }
 
   public async getMemberByUsername(username: string): Promise<MemberRecord | null> {
     const clean = username.trim().toLowerCase();
     if (!clean) return null;
-    const { data, error } = await this.client.from('fef_members').select('*').eq('username', clean).maybeSingle();
-    if (error) throw new Error(`DB_READ_ERROR: ${error.message}`);
+    const { data, error, status } = await this.client.from('fef_members').select('*').eq('username', clean).maybeSingle();
+    if (error) throw new Error(formatSanitizedReadError(error, status));
     return data ? mapMemberRow(data) : null;
   }
 
@@ -375,8 +398,8 @@ export class SupabaseLicenseRepository implements LicenseRepository {
   }
 
   public async getAllMembers(): Promise<MemberRecord[]> {
-    const { data, error } = await this.client.from('fef_members').select('*').order('created_at', { ascending: false });
-    if (error) throw new Error(`DB_READ_ERROR: ${error.message}`);
+    const { data, error, status } = await this.client.from('fef_members').select('*').order('created_at', { ascending: false });
+    if (error) throw new Error(formatSanitizedReadError(error, status));
     return (data || []).map(mapMemberRow);
   }
 
