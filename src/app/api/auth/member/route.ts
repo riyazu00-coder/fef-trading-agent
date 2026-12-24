@@ -271,8 +271,17 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: false, error: 'UNSUPPORTED_ACTION' }, { status: 400 });
-  } catch {
-    console.error('[MEMBER AUTH POST ERROR]: INTERNAL_SERVER_ERROR');
-    return NextResponse.json({ success: false, error: 'INTERNAL_SERVER_ERROR' }, { status: 500 });
+  } catch (error: unknown) {
+    const rawMsg = error instanceof Error ? error.message : '';
+    const codeMatch = rawMsg.match(/^([A-Z][A-Z0-9_]{2,64})(?::|$)/);
+    console.error('[MEMBER AUTH POST ERROR]', {
+      name: error instanceof Error ? error.name : 'Error',
+      code: codeMatch ? codeMatch[1] : 'INTERNAL_SERVER_ERROR',
+    });
+
+    return NextResponse.json(
+      { success: false, error: 'INTERNAL_SERVER_ERROR' },
+      { status: 500 }
+    );
   }
 }
