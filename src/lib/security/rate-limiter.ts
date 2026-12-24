@@ -83,7 +83,8 @@ export async function checkApiRateLimit(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      // Atomic single-roundtrip Upstash pipeline: INCR + EXPIRE NX guarantees TTL even under concurrent crashes
+      // Atomic single-roundtrip Upstash pipeline: INCR + EXPIRE NX (2 cmds instead of 3 — 33% quota reduction).
+      // TTL is omitted on the happy path; safe retryAfterSec falls back to windowSec.
       const pipeRes = await fetch(`${kvUrl}/pipeline`, {
         method: 'POST',
         headers: {
@@ -93,7 +94,6 @@ export async function checkApiRateLimit(
         body: JSON.stringify([
           ['INCR', bucketKey],
           ['EXPIRE', bucketKey, String(windowSec), 'NX'],
-          ['TTL', bucketKey],
         ]),
         cache: 'no-store',
         signal: controller.signal,
@@ -102,19 +102,19 @@ export async function checkApiRateLimit(
         const json = await pipeRes.json();
         if (Array.isArray(json) && json.length >= 1 && !json[0]?.error) {
           const count = Number(json[0]?.result);
-          const rawTtl = Number(json[2]?.result);
-          const retryAfterSec =
-            Number.isFinite(rawTtl) && rawTtl > 0 ? Math.min(rawTtl, windowSec) : windowSec;
           if (Number.isFinite(count) && count >= 1) {
             return {
               allowed: count <= maxRequests,
               remaining: Math.max(0, maxRequests - count),
               distributed: true,
-              retryAfterSec: count > maxRequests ? retryAfterSec : undefined,
+              retryAfterSec: count > maxRequests ? windowSec : undefined,
               enforcement: 'DISTRIBUTED_KV',
             };
           }
         }
+        console.warn('[RateLimiter] Upstash item error');
+      } else {
+        console.warn(`[RateLimiter] Upstash HTTP ${pipeRes.status}`);
       }
       if (requireDistributed) {
         return {

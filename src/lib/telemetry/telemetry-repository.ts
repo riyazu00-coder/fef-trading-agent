@@ -35,10 +35,24 @@ export interface TelemetryConfig {
 }
 
 export const DEFAULT_TELEMETRY_CONFIG: TelemetryConfig = {
-  heartbeatTtlSec: 60, // Keep heartbeat record in store for 60s so age can be evaluated dynamically without sudden key eviction cliff
-  quoteTtlSec: 30, // Quotes expire if older than 30s
-  nonceTtlSec: 60, // Nonce stored for 60s (must exceed 15s timestamp tolerance)
+  heartbeatTtlSec: 180, // Free-tier 60s push cadence with safe headroom before eviction
+  quoteTtlSec: 180, // Packed quote snapshot TTL aligned with 60s cloud cadence
+  nonceTtlSec: 120, // Nonce stored for 120s (exceeds replay timestamp tolerance)
 };
+
+export interface PackedQuoteSnapshot {
+  schemaVersion: 1;
+  deviceId: string;
+  capturedAt: string;
+  receivedAt: string;
+  sequence: number;
+  quotes: Record<string, StoredRecord<QuoteItem>>;
+}
+
+// Public-only short read-through cache (NEVER used for writes, nonces, rate limiting, or device-scoped reads)
+const globalReadCache: Map<string, { value: any; cachedAt: number }> =
+  (globalThis as any).__fef_telemetry_read_cache__ || new Map();
+(globalThis as any).__fef_telemetry_read_cache__ = globalReadCache;
 
 // Global memory store shared across route invocations in serverless warm container
 const globalMemoryStore: Map<string, { value: any; expiresAt: number }> =
@@ -126,6 +140,7 @@ export class TelemetryRepository {
         if (Array.isArray(data) && data.length > 0) {
           if (data[0].error) {
             if (!this.isMemoryFallbackAllowed()) {
+              console.warn('[TelemetryRepository] Upstash Redis item error (production fail-closed)');
               throw new Error('TELEMETRY_STORE_UNAVAILABLE');
             }
             console.warn('[TelemetryRepository] Upstash Redis item error, falling back to local memoryStore');
@@ -137,16 +152,19 @@ export class TelemetryRepository {
       }
 
       if (!this.isMemoryFallbackAllowed()) {
+        console.warn(`[TelemetryRepository] Upstash HTTP ${res.status} (production fail-closed)`);
         throw new Error('TELEMETRY_STORE_UNAVAILABLE');
       }
       console.warn(`[TelemetryRepository] Upstash status ${res.status}, falling back to local memoryStore`);
       return this.execMemoryCommand(command);
     } catch (err: any) {
-      if (!this.isMemoryFallbackAllowed()) {
-        throw new Error('TELEMETRY_STORE_UNAVAILABLE');
-      }
       if (err?.message === 'TELEMETRY_STORE_UNAVAILABLE' || err?.message === 'TELEMETRY_STORE_NOT_CONFIGURED') {
         throw err;
+      }
+      if (!this.isMemoryFallbackAllowed()) {
+        const safeErrName = err && typeof err.name === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(err.name) ? err.name : 'Error';
+        console.warn(`[TelemetryRepository] Upstash request failed (${safeErrName}, production fail-closed)`);
+        throw new Error('TELEMETRY_STORE_UNAVAILABLE');
       }
       console.warn('[TelemetryRepository] Upstash request failed, falling back to local memoryStore');
       return this.execMemoryCommand(command);
@@ -191,6 +209,7 @@ export class TelemetryRepository {
           return data.map((item, idx) => {
             if (item.error) {
               if (!this.isMemoryFallbackAllowed()) {
+                console.warn('[TelemetryRepository] Upstash pipeline item error (production fail-closed)');
                 throw new Error('TELEMETRY_STORE_UNAVAILABLE');
               }
               return this.execMemoryCommand(commands[idx]);
@@ -201,16 +220,19 @@ export class TelemetryRepository {
       }
 
       if (!this.isMemoryFallbackAllowed()) {
+        console.warn(`[TelemetryRepository] Upstash pipeline HTTP ${res.status} (production fail-closed)`);
         throw new Error('TELEMETRY_STORE_UNAVAILABLE');
       }
       console.warn(`[TelemetryRepository] Upstash pipeline status ${res.status}, falling back to local memoryStore`);
       return commands.map((cmd) => this.execMemoryCommand(cmd));
     } catch (err: any) {
-      if (!this.isMemoryFallbackAllowed()) {
-        throw new Error('TELEMETRY_STORE_UNAVAILABLE');
-      }
       if (err?.message === 'TELEMETRY_STORE_UNAVAILABLE' || err?.message === 'TELEMETRY_STORE_NOT_CONFIGURED') {
         throw err;
+      }
+      if (!this.isMemoryFallbackAllowed()) {
+        const safeErrName = err && typeof err.name === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(err.name) ? err.name : 'Error';
+        console.warn(`[TelemetryRepository] Upstash pipeline failed (${safeErrName}, production fail-closed)`);
+        throw new Error('TELEMETRY_STORE_UNAVAILABLE');
       }
       console.warn('[TelemetryRepository] Upstash pipeline request failed, falling back to local memoryStore');
       return commands.map((cmd) => this.execMemoryCommand(cmd));
@@ -413,12 +435,12 @@ export class TelemetryRepository {
       sequence,
     };
     const jsonStr = JSON.stringify(record);
-    const cmds: string[][] = [['SET', `cortex:telemetry:v1:account:${safeDev}`, jsonStr, 'EX', '60']];
+    const cmds: string[][] = [['SET', `cortex:telemetry:v1:account:${safeDev}`, jsonStr, 'EX', '180']];
     const allowPublic = typeof publishToPublicLatest === 'boolean'
       ? publishToPublicLatest
       : this.shouldPublishToPublicLatest(safeDev);
     if (allowPublic) {
-      cmds.push(['SET', 'cortex:telemetry:v1:account:latest', jsonStr, 'EX', '60']);
+      cmds.push(['SET', 'cortex:telemetry:v1:account:latest', jsonStr, 'EX', '180']);
     }
     await this.execRedisPipeline(cmds);
   }
@@ -451,6 +473,11 @@ export class TelemetryRepository {
   // =========================================================================
 
   private static readonly QUOTE_INDEX_KEY = 'cortex:telemetry:v1:quote:index';
+  private static readonly PACKED_QUOTES_LATEST_KEY = 'cortex:telemetry:v1:quotes:latest';
+
+  public static getPackedQuotesKeyForDevice(deviceId: string): string {
+    return `cortex:telemetry:v1:quotes:${deviceId}`;
+  }
 
   public async saveQuoteSnapshot(
     deviceId: string,
@@ -464,57 +491,102 @@ export class TelemetryRepository {
     const publishPublic = typeof publishToPublicLatest === 'boolean'
       ? publishToPublicLatest
       : this.shouldPublishToPublicLatest(safeDev);
-    const commands: string[][] = [];
 
-    for (const q of quotes) {
-      const record: StoredRecord<QuoteItem> = {
-        data: q,
-        deviceId: safeDev,
-        capturedAt,
-        receivedAt,
-        sequence,
-      };
-      const serialized = JSON.stringify(record);
-      commands.push(['SET', `cortex:telemetry:v1:quote:${safeDev}:${q.symbol}`, serialized, 'EX', String(this.config.quoteTtlSec)]);
-      if (publishPublic) {
-        commands.push(['SET', `cortex:telemetry:v1:quote:${q.symbol}`, serialized, 'EX', String(this.config.quoteTtlSec)]);
+    const bounded = quotes.slice(0, 50);
+    if (bounded.length === 0) return;
+
+    const packedMap: Record<string, StoredRecord<QuoteItem>> = {};
+    for (const q of bounded) {
+      if (
+        q &&
+        typeof q.symbol === 'string' &&
+        typeof q.bid === 'number' &&
+        typeof q.ask === 'number' &&
+        isFinite(q.bid) &&
+        isFinite(q.ask)
+      ) {
+        packedMap[q.symbol] = {
+          data: q,
+          deviceId: safeDev,
+          capturedAt,
+          receivedAt,
+          sequence,
+        };
       }
     }
 
-    if (quotes.length > 0) {
-      const symbolsJson = JSON.stringify(quotes.map((q) => q.symbol));
-      commands.push([
-        'SET',
-        `cortex:telemetry:v1:quote-index:${safeDev}`,
-        symbolsJson,
-        'EX',
-        String(this.config.quoteTtlSec),
-      ]);
-      if (publishPublic) {
-        commands.push([
-          'SET',
-          TelemetryRepository.QUOTE_INDEX_KEY,
-          symbolsJson,
-          'EX',
-          String(this.config.quoteTtlSec),
-        ]);
-      }
-    }
+    if (Object.keys(packedMap).length === 0) return;
 
-    if (commands.length > 0) {
-      await this.execRedisPipeline(commands);
+    const packedSnapshot: PackedQuoteSnapshot = {
+      schemaVersion: 1,
+      deviceId: safeDev,
+      capturedAt,
+      receivedAt,
+      sequence,
+      quotes: packedMap,
+    };
+    const serialized = JSON.stringify(packedSnapshot);
+
+    // Compact packed snapshot: 1-2 SET commands total instead of 52 individual symbol SETs!
+    const commands: string[][] = [
+      ['SET', TelemetryRepository.getPackedQuotesKeyForDevice(safeDev), serialized, 'EX', String(this.config.quoteTtlSec)],
+    ];
+    if (publishPublic) {
+      commands.push(['SET', TelemetryRepository.PACKED_QUOTES_LATEST_KEY, serialized, 'EX', String(this.config.quoteTtlSec)]);
+    }
+    await this.execRedisPipeline(commands);
+  }
+
+  private parsePackedQuotes(raw: string | null, expectedDeviceId?: string): Record<string, StoredRecord<QuoteItem>> | null {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as PackedQuoteSnapshot;
+      if (!parsed || parsed.schemaVersion !== 1 || !parsed.quotes || typeof parsed.quotes !== 'object') {
+        return null;
+      }
+      if (expectedDeviceId && parsed.deviceId !== expectedDeviceId) return null;
+      const output: Record<string, StoredRecord<QuoteItem>> = {};
+      for (const [sym, record] of Object.entries(parsed.quotes)) {
+        if (
+          record &&
+          (!expectedDeviceId || record.deviceId === expectedDeviceId) &&
+          record.data &&
+          typeof record.data.symbol === 'string' &&
+          typeof record.data.bid === 'number' &&
+          typeof record.data.ask === 'number' &&
+          isFinite(record.data.bid) &&
+          isFinite(record.data.ask)
+        ) {
+          output[sym] = record;
+        }
+      }
+      return output;
+    } catch {
+      return null;
     }
   }
 
   public async getLatestQuote(symbol: string, deviceId?: string): Promise<StoredRecord<QuoteItem> | null> {
-    const key = deviceId
-      ? `cortex:telemetry:v1:quote:${this.normalizeDeviceId(deviceId)}:${symbol}`
+    const safeDev = deviceId ? this.normalizeDeviceId(deviceId) : undefined;
+    // Try packed snapshot first (1 GET)
+    const packedKey = safeDev
+      ? TelemetryRepository.getPackedQuotesKeyForDevice(safeDev)
+      : TelemetryRepository.PACKED_QUOTES_LATEST_KEY;
+    const packedRaw = await this.execRedisCommand(['GET', packedKey]);
+    const packedMap = this.parsePackedQuotes(packedRaw, safeDev);
+    if (packedMap && packedMap[symbol]) {
+      return packedMap[symbol];
+    }
+
+    // Migration-safe backward-compatible fallback to legacy per-symbol key
+    const legacyKey = safeDev
+      ? `cortex:telemetry:v1:quote:${safeDev}:${symbol}`
       : `cortex:telemetry:v1:quote:${symbol}`;
-    const result = await this.execRedisCommand(['GET', key]);
+    const result = await this.execRedisCommand(['GET', legacyKey]);
     if (!result) return null;
     try {
       const parsed = JSON.parse(result) as StoredRecord<QuoteItem>;
-      if (deviceId && parsed?.deviceId !== this.normalizeDeviceId(deviceId)) return null;
+      if (safeDev && parsed?.deviceId !== safeDev) return null;
       return parsed;
     } catch {
       return null;
@@ -524,6 +596,12 @@ export class TelemetryRepository {
   public async getQuotesForDevice(deviceId: string): Promise<Record<string, StoredRecord<QuoteItem>>> {
     const safeDev = this.normalizeDeviceId(deviceId);
     try {
+      // Try packed snapshot first (1 GET instead of GET + MGET 25 keys)
+      const packedRaw = await this.execRedisCommand(['GET', TelemetryRepository.getPackedQuotesKeyForDevice(safeDev)]);
+      const packed = this.parsePackedQuotes(packedRaw, safeDev);
+      if (packed) return packed;
+
+      // Migration-safe legacy fallback
       const indexRaw = await this.execRedisCommand(['GET', `cortex:telemetry:v1:quote-index:${safeDev}`]);
       if (!indexRaw) return {};
       const symbols = JSON.parse(indexRaw);
@@ -560,6 +638,12 @@ export class TelemetryRepository {
   public async getLatestQuotes(deviceId?: string): Promise<Record<string, StoredRecord<QuoteItem>>> {
     if (deviceId) return this.getQuotesForDevice(deviceId);
     try {
+      // Try packed snapshot first (1 GET instead of GET + MGET 25 keys)
+      const packedRaw = await this.execRedisCommand(['GET', TelemetryRepository.PACKED_QUOTES_LATEST_KEY]);
+      const packed = this.parsePackedQuotes(packedRaw);
+      if (packed) return packed;
+
+      // Migration-safe legacy fallback
       const indexRaw = await this.execRedisCommand(['GET', TelemetryRepository.QUOTE_INDEX_KEY]);
       if (!indexRaw) return {};
 
@@ -677,12 +761,12 @@ export class TelemetryRepository {
       sequence,
     };
     const jsonStr = JSON.stringify(record);
-    const cmds: string[][] = [['SET', `cortex:telemetry:v1:intelligence:${safeDev}`, jsonStr, 'EX', '120']];
+    const cmds: string[][] = [['SET', `cortex:telemetry:v1:intelligence:${safeDev}`, jsonStr, 'EX', '300']];
     const allowPublic = typeof publishToPublicLatest === 'boolean'
       ? publishToPublicLatest
       : this.shouldPublishToPublicLatest(safeDev);
     if (allowPublic) {
-      cmds.push(['SET', 'cortex:telemetry:v1:intelligence:latest', jsonStr, 'EX', '120']);
+      cmds.push(['SET', 'cortex:telemetry:v1:intelligence:latest', jsonStr, 'EX', '300']);
     }
     await this.execRedisPipeline(cmds);
   }

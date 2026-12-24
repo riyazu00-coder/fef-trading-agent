@@ -458,18 +458,24 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
     }
   }, []);
 
-  // Poll at 3s when healthy; apply bounded exponential backoff (up to 10s) when offline; reset on tab focus
+  // Poll at 3s on localhost; 60s on hosted cloud (Free-Tier Redis quota preservation) with bounded backoff when offline
   useEffect(() => {
     let cancelled = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const isLocalHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
+    const basePollMs = isLocalHost ? 3000 : 60000;
+    const maxBackoffMs = isLocalHost ? 10000 : 120000;
 
     const scheduleNext = () => {
       if (cancelled) return;
       const failures = consecutiveFailuresRef.current;
       const delay =
         connectionStateRef.current === 'OFFLINE' && failures > 0
-          ? Math.min(Math.round(3000 * Math.pow(1.5, Math.min(failures - 1, 4))), 10000)
-          : 3000;
+          ? Math.min(Math.round(basePollMs * Math.pow(1.5, Math.min(failures - 1, 4))), maxBackoffMs)
+          : basePollMs;
       if (pollTimer) clearTimeout(pollTimer);
       pollTimer = setTimeout(runPoll, delay);
     };
@@ -482,7 +488,7 @@ export const MT5TelemetryProvider: React.FC<{ children: React.ReactNode }> = ({ 
     runPoll();
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && !cancelled) {
+      if (document.visibilityState === 'visible' && !cancelled && isLocalHost) {
         if (pollTimer) clearTimeout(pollTimer);
         runPoll();
       }

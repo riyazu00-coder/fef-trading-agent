@@ -943,9 +943,17 @@ function buildLocalIntelligenceSummary() {
   };
 }
 
+const CLOUD_HEARTBEAT_INTERVAL_MS = Math.max(4000, Number(process.env.FEF_CLOUD_HEARTBEAT_INTERVAL_MS || 60000));
+const CLOUD_ACCOUNT_INTERVAL_MS = Math.max(30000, Number(process.env.FEF_CLOUD_ACCOUNT_INTERVAL_MS || 60000));
+const CLOUD_INTELLIGENCE_INTERVAL_MS = Math.max(10000, Number(process.env.FEF_CLOUD_INTELLIGENCE_INTERVAL_MS || 120000));
+const CLOUD_CANDLE_INTERVAL_MS = Math.max(120000, Number(process.env.FEF_CLOUD_CANDLE_INTERVAL_MS || 600000));
+let cloudBackoffFailures = 0;
+let cloudNextRetryAt = 0;
+
 /**
  * 2. Independent Asynchronous Cloud Telemetry Ingress Worker
- * Runs in its own decoupled loop with exponential backoff on HTTP 503/429.
+ * Runs in its own decoupled loop with exponential backoff + jitter on HTTP 503/429.
+ * Free-tier defaults: heartbeat/quotes 60s, account 60s (change-based), intel 120s, candles 600s.
  * NEVER blocks or delays local SQLite persistence.
  */
 async function dispatchCloudTelemetryPush() {
@@ -956,7 +964,11 @@ async function dispatchCloudTelemetryPush() {
   const { heartbeatPayload, accountPayload, quotesList, candleSnapshots, isConnected, nowIso } = latestTelemetryPayloads;
   const nowMs = Date.now();
 
-  const shouldPushCloudQuotes = (nowMs - lastCloudHeartbeatTime >= 4000);
+  if (nowMs < cloudNextRetryAt) {
+    return { success: true, throttled: true, backoff: true };
+  }
+
+  const shouldPushCloudQuotes = (nowMs - lastCloudHeartbeatTime >= CLOUD_HEARTBEAT_INTERVAL_MS);
   if (!shouldPushCloudQuotes) {
     return { success: true, throttled: true };
   }
@@ -974,16 +986,26 @@ async function dispatchCloudTelemetryPush() {
     const hbRes = await postTelemetryOutbound(heartbeatEnvelope);
     if (!hbRes || !hbRes.success) {
       lastCloudSyncSuccess = false;
-      lastCloudErrorNotice = `HTTP ${hbRes?.statusCode || 'FAIL'}`;
+      const sc = hbRes?.statusCode;
+      lastCloudErrorNotice = `HTTP ${sc || 'FAIL'}`;
+      if (sc === 429 || sc === 503 || !sc) {
+        cloudBackoffFailures = Math.min(cloudBackoffFailures + 1, 4);
+        const baseDelay = Math.min(60000 * Math.pow(2, cloudBackoffFailures - 1), 300000);
+        const jitter = Math.floor(Math.random() * 5000);
+        cloudNextRetryAt = nowMs + baseDelay + jitter;
+      }
       return hbRes || { success: false };
     }
+    cloudBackoffFailures = 0;
+    cloudNextRetryAt = 0;
     lastCloudSyncSuccess = true;
     lastCloudErrorNotice = null;
 
     if (!isConnected) return { success: true };
 
     const currentAccountJson = accountPayload ? JSON.stringify(accountPayload) : '';
-    const shouldPushAccount = accountPayload && (currentAccountJson !== lastPushedAccountJson || nowMs - lastCloudAccountTime >= 30000);
+    const accountChanged = currentAccountJson !== lastPushedAccountJson;
+    const shouldPushAccount = accountPayload && (accountChanged || nowMs - lastCloudAccountTime >= CLOUD_ACCOUNT_INTERVAL_MS) && (nowMs - lastCloudAccountTime >= CLOUD_ACCOUNT_INTERVAL_MS || lastCloudAccountTime === 0);
     if (shouldPushAccount) {
       const accountEnvelope = {
         version: 1,
@@ -1010,8 +1032,8 @@ async function dispatchCloudTelemetryPush() {
       await postTelemetryOutbound(quoteEnvelope);
     }
 
-    // Remote Intelligence Telemetry (Phase 11E: Decision Engine V2 & 32-Agent Summary)
-    const shouldPushIntelligence = nowMs - lastCloudIntelligenceTime >= 10000;
+    // Remote Intelligence Telemetry (throttled to 120s for Free-Tier quota preservation)
+    const shouldPushIntelligence = nowMs - lastCloudIntelligenceTime >= CLOUD_INTELLIGENCE_INTERVAL_MS;
     if (shouldPushIntelligence) {
       const intelPayload = buildLocalIntelligenceSummary();
       const intelEnvelope = {
@@ -1026,7 +1048,7 @@ async function dispatchCloudTelemetryPush() {
       lastCloudIntelligenceTime = nowMs;
     }
 
-    const shouldPushCandles = candleSnapshots.length > 0 && (lastCloudCandleTime === 0 || nowMs - lastCloudCandleTime >= 300000);
+    const shouldPushCandles = candleSnapshots.length > 0 && (lastCloudCandleTime === 0 || nowMs - lastCloudCandleTime >= CLOUD_CANDLE_INTERVAL_MS);
     if (shouldPushCandles) {
       for (const cs of candleSnapshots) {
         const candleEnvelope = {

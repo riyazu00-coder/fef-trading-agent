@@ -106,6 +106,7 @@ function publishRuntimeSnapshotToCloud(payload: Record<string, any>): Promise<nu
 export class BackgroundAutonomousWorker {
   private isRunning: boolean = false;
   private intervalTimer: NodeJS.Timeout | null = null;
+  private lastCloudSyncAt = 0;
   private cycleCount: number = 0;
   private isCycleInProgress: boolean = false;
 
@@ -291,19 +292,25 @@ export class BackgroundAutonomousWorker {
         alertRecords
       );
 
-      // 6b. Push signed sanitized runtime snapshot to Cloud KV (non-blocking)
-      const cloudStatus = await publishRuntimeSnapshotToCloud({
-        workerBootId: WORKER_BOOT_ID,
-        lastCycle: this.cycleCount,
-        lastHeartbeat: iso,
-        status: 'ACTIVE',
-        healthyProvidersCount: healthyCount,
-        totalProvidersCount: healthReports.length,
-        monitoredAssetsCount: Object.keys(snapshots).length,
-        snapshots,
-        transitions: transitions.slice(0, 20),
-        recentAlerts: alertRecords.slice(0, 20),
-      });
+      // 6b. Push signed sanitized runtime snapshot to Cloud KV (throttled to 120s for Free-Tier quota preservation)
+      const cloudSyncIntervalMs = Math.max(15_000, Number(process.env.FEF_WORKER_CLOUD_SYNC_INTERVAL_MS || 120_000));
+      const nowMs = Date.now();
+      let cloudStatus: number | null = null;
+      if (this.lastCloudSyncAt === 0 || nowMs - this.lastCloudSyncAt >= cloudSyncIntervalMs) {
+        this.lastCloudSyncAt = nowMs;
+        cloudStatus = await publishRuntimeSnapshotToCloud({
+          workerBootId: WORKER_BOOT_ID,
+          lastCycle: this.cycleCount,
+          lastHeartbeat: iso,
+          status: 'ACTIVE',
+          healthyProvidersCount: healthyCount,
+          totalProvidersCount: healthReports.length,
+          monitoredAssetsCount: Object.keys(snapshots).length,
+          snapshots,
+          transitions: transitions.slice(0, 20),
+          recentAlerts: alertRecords.slice(0, 20),
+        });
+      }
 
       // 7. Structured Console Status
       if (this.cycleCount % 4 === 1 || newAlerts.length > 0) {

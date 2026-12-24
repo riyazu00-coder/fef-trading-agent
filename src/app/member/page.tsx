@@ -141,10 +141,10 @@ export default function MemberPortalPage() {
               )}
             </div>
 
-            {/* Card 3: MT5 Telemetry & Local Bridge */}
+            {/* Card 3: MT5 Telemetry & Cloud Ingress */}
             <div className="ghost-glass-panel rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between border-b border-white/10 pb-2">
-                <span className="text-gray-400 uppercase tracking-wider text-[11px]">3. MT5 Connector</span>
+                <span className="text-gray-400 uppercase tracking-wider text-[11px]">3. MT5 Cloud Telemetry</span>
                 <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                   telemetry.connectionStatus === 'DEGRADED'
                     ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
@@ -157,18 +157,44 @@ export default function MemberPortalPage() {
                   {telemetry.connectionStatus === 'DEGRADED'
                     ? 'DEGRADED / RECONNECTING'
                     : isMt5Connected && (isLocalBridgeOnline || telemetry.account?.broker)
-                    ? 'CONNECTED'
+                    ? 'CLOUD TELEMETRY LIVE'
                     : isLocalBridgeOnline
                     ? 'BRIDGE ONLINE (NO MT5)'
-                    : 'WAITING FOR MT5'}
+                    : 'NO CLOUD TELEMETRY'}
                 </span>
               </div>
 
               <div className="space-y-2 text-xs">
                 <div className="flex justify-between">
-                  <span className="text-gray-500">Local Bridge (5556):</span>
-                  <span className={isLocalBridgeOnline ? 'text-emerald-400 font-bold' : 'text-gray-500'}>
-                    {isLocalBridgeOnline ? '127.0.0.1:5556 ACTIVE' : 'OFFLINE'}
+                  <span className="text-gray-500">Telemetry Source:</span>
+                  <span className={telemetry.transport === 'OUTBOUND_TELEMETRY_INGRESS' ? 'text-cyan-300 font-bold' : 'text-gray-400'}>
+                    {telemetry.transport === 'OUTBOUND_TELEMETRY_INGRESS' ? 'CLOUD INGRESS' : 'LOCAL / DIRECT'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-500">Cloud Store / Bridge:</span>
+                  <span className={isLocalBridgeOnline ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
+                    {isLocalBridgeOnline
+                      ? 'ACTIVE'
+                      : telemetry.transport === 'OUTBOUND_TELEMETRY_INGRESS'
+                      ? 'NO CLOUD DATA'
+                      : 'OFFLINE'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-500">Telemetry Freshness:</span>
+                  <span className={
+                    telemetry.eaHeartbeatFresh
+                      ? 'text-emerald-400 font-bold'
+                      : telemetry.heartbeatAgeMs !== null
+                      ? 'text-amber-400 font-bold'
+                      : 'text-gray-500'
+                  }>
+                    {telemetry.eaHeartbeatFresh
+                      ? `FRESH (${telemetry.heartbeatAgeMs !== null ? `${Math.round(telemetry.heartbeatAgeMs / 1000)}s` : 'OK'})`
+                      : telemetry.heartbeatAgeMs !== null
+                      ? `STALE (${Math.round(telemetry.heartbeatAgeMs / 1000)}s)`
+                      : 'NONE'}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -321,9 +347,9 @@ export default function MemberPortalPage() {
 
               {/* Workstation Requirement Note */}
               <div className="p-3.5 bg-amber-950/30 border border-amber-500/30 rounded-xl text-[11px] text-amber-200/90 leading-relaxed flex items-start space-x-2.5">
-                <span className="text-base flex-shrink-0">⚠️</span>
+                <span className="text-base flex-shrink-0">ℹ️</span>
                 <span>
-                  <strong>Workstation Requirement Note:</strong> Automated credential provisioning requires the FEF local background service to be running on your computer. If configuring on a new workstation for the first time, ensure your local FEF connectivity package is active before attaching the EA.
+                  <strong>Workstation Note:</strong> Portal login, license status, and EA download do not require a local background service. The FEF local connectivity service is required only on the Windows PC where MetaTrader 5 runs, for automated credential provisioning and live MT5 telemetry streaming. Hosted web connection status reflects Cloud Telemetry Ingress and does not directly probe your PC&apos;s local bridge.
                 </span>
               </div>
 
